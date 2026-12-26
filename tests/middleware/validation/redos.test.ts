@@ -111,9 +111,9 @@ describe('detection is preserved', () => {
   })
 
   it.each([
-    ['a<!-- 1 -->b<!-- 2', 'ab<!-- 2'],
+    ['a<!-- 1 -->b<!-- 2', 'ab&lt;!-- 2'],
     ['<a 1href="https://example.com" title="t">x</a>', '<a href="https:&#x2F;&#x2F;example.com" title="t">x</a>'],
-    ['<p>1 < 2</p>', '<p>1 < 2</p>'],
+    ['<p>1 < 2</p>', '<p>1 &lt; 2</p>'],
   ])('sanitizeHtml(%j) returns %j', (input, expected) => {
     expect(sanitizeHtml(input)).toBe(expected)
   })

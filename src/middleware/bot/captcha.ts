@@ -377,7 +377,7 @@ function hasBody(req: NextRequest): boolean {
  */
 async function getRequestBody(req: NextRequest): Promise<unknown> {
   try {
-    const contentType = req.headers.get('content-type') || ''
+    const contentType = (req.headers.get('content-type') || '').toLowerCase()
 
     if (contentType.includes('application/json')) {
       const cloned = req.clone()

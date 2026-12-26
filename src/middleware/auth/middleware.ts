@@ -1,20 +1,34 @@
 import type { NextRequest } from 'next/server'
+import type { RouteHandler, WrappedHandler } from '../../core/types'
 import type {
   AuthConfig,
   AuthUser,
   AuthError,
   JWTConfig,
+  JWTPayload,
   APIKeyConfig,
   SessionConfig,
   RBACConfig,
 } from './types'
 import { verifyJWT, extractBearerToken } from './jwt'
 
-type RouteHandler = (req: NextRequest) => Response | Promise<Response>
-type AuthenticatedHandler = (
-  req: NextRequest,
-  ctx: { user: AuthUser; token?: string }
-) => Response | Promise<Response>
+interface AuthContext {
+  user: AuthUser
+  token?: string
+}
+
+/**
+ * Default mapping of token claims to a user
+ */
+function payloadToUser(payload: JWTPayload): AuthUser {
+  return {
+    id: payload.sub || '',
+    email: payload.email as string | undefined,
+    name: payload.name as string | undefined,
+    roles: payload.roles as string[] | undefined,
+    permissions: payload.permissions as string[] | undefined,
+  }
+}
 
 /**
  * Default error response
@@ -51,14 +65,17 @@ async function getTokenFromRequest(
 /**
  * JWT Authentication middleware
  */
-export function withJWT(
-  handler: AuthenticatedHandler,
+// The overload without T lets TypeScript infer `ctx` through nested middleware
+export function withJWT(handler: RouteHandler<AuthContext>, config: JWTConfig): (req: NextRequest, ctx?: unknown) => Promise<Response>
+export function withJWT<T>(handler: RouteHandler<T & AuthContext>, config: JWTConfig): WrappedHandler<T>
+export function withJWT<T>(
+  handler: RouteHandler<T & AuthContext>,
   config: JWTConfig
-): RouteHandler {
+): WrappedHandler<T> {
   const secret = config.secret || process.env.JWT_SECRET
   const effectiveConfig = { ...config, secret }
 
-  return async (req: NextRequest): Promise<Response> => {
+  return async (req, ctx) => {
     const token = await getTokenFromRequest(req, effectiveConfig)
 
     if (!token) {
@@ -76,31 +93,25 @@ export function withJWT(
     }
 
     // Map payload to user
-    const user: AuthUser = effectiveConfig.mapUser
-      ? await effectiveConfig.mapUser(payload)
-      : {
-          id: payload.sub || '',
-          email: payload.email as string | undefined,
-          name: payload.name as string | undefined,
-          roles: payload.roles as string[] | undefined,
-          permissions: payload.permissions as string[] | undefined,
-        }
+    const user = await (effectiveConfig.mapUser ?? payloadToUser)(payload)
 
-    return handler(req, { user, token })
+    return handler(req, { ...(ctx as T), user, token })
   }
 }
 
 /**
  * API Key Authentication middleware
  */
-export function withAPIKey(
-  handler: AuthenticatedHandler,
+export function withAPIKey(handler: RouteHandler<AuthContext>, config: APIKeyConfig): (req: NextRequest, ctx?: unknown) => Promise<Response>
+export function withAPIKey<T>(handler: RouteHandler<T & AuthContext>, config: APIKeyConfig): WrappedHandler<T>
+export function withAPIKey<T>(
+  handler: RouteHandler<T & AuthContext>,
   config: APIKeyConfig
-): RouteHandler {
+): WrappedHandler<T> {
   const headerName = config.headerName || 'x-api-key'
   const queryParam = config.queryParam || 'api_key'
 
-  return async (req: NextRequest): Promise<Response> => {
+  return async (req, ctx) => {
     // Try header first
     let apiKey = req.headers.get(headerName)
 
@@ -128,20 +139,22 @@ export function withAPIKey(
       })
     }
 
-    return handler(req, { user })
+    return handler(req, { ...(ctx as T), user })
   }
 }
 
 /**
  * Session/Cookie Authentication middleware
  */
-export function withSession(
-  handler: AuthenticatedHandler,
+export function withSession(handler: RouteHandler<AuthContext>, config: SessionConfig): (req: NextRequest, ctx?: unknown) => Promise<Response>
+export function withSession<T>(handler: RouteHandler<T & AuthContext>, config: SessionConfig): WrappedHandler<T>
+export function withSession<T>(
+  handler: RouteHandler<T & AuthContext>,
   config: SessionConfig
-): RouteHandler {
+): WrappedHandler<T> {
   const cookieName = config.cookieName || 'session'
 
-  return async (req: NextRequest): Promise<Response> => {
+  return async (req, ctx) => {
     const sessionId = req.cookies.get(cookieName)?.value
 
     if (!sessionId) {
@@ -162,7 +175,7 @@ export function withSession(
       })
     }
 
-    return handler(req, { user })
+    return handler(req, { ...(ctx as T), user })
   }
 }
 
@@ -170,14 +183,13 @@ export function withSession(
  * Role-based access control middleware
  * Must be used after authentication middleware
  */
-export function withRoles(
-  handler: AuthenticatedHandler,
+export function withRoles(handler: RouteHandler<AuthContext>, config: RBACConfig): (req: NextRequest, ctx: AuthContext) => Promise<Response>
+export function withRoles<T>(handler: RouteHandler<T & AuthContext>, config: RBACConfig): (req: NextRequest, ctx: T & AuthContext) => Promise<Response>
+export function withRoles<T>(
+  handler: RouteHandler<T & AuthContext>,
   config: RBACConfig
-): (req: NextRequest, ctx: { user: AuthUser; token?: string }) => Promise<Response> {
-  return async (
-    req: NextRequest,
-    ctx: { user: AuthUser; token?: string }
-  ): Promise<Response> => {
+): (req: NextRequest, ctx: T & AuthContext) => Promise<Response> {
+  return async (req, ctx) => {
     const { user } = ctx
 
     // Get user roles
@@ -235,13 +247,15 @@ export function withRoles(
 /**
  * Combined auth middleware with multiple strategies
  */
-export function withAuth(
-  handler: AuthenticatedHandler,
+export function withAuth(handler: RouteHandler<AuthContext>, config: AuthConfig): (req: NextRequest, ctx?: unknown) => Promise<Response>
+export function withAuth<T>(handler: RouteHandler<T & AuthContext>, config: AuthConfig): WrappedHandler<T>
+export function withAuth<T>(
+  handler: RouteHandler<T & AuthContext>,
   config: AuthConfig
-): RouteHandler {
+): WrappedHandler<T> {
   const onError = config.onError || defaultErrorResponse
 
-  return async (req: NextRequest): Promise<Response> => {
+  return async (req, ctx) => {
     let user: AuthUser | null = null
     let token: string | undefined
 
@@ -254,14 +268,7 @@ export function withAuth(
       if (jwtToken) {
         const { payload, error } = await verifyJWT(jwtToken, jwtConfig)
         if (!error && payload) {
-          user = jwtConfig.mapUser
-            ? await jwtConfig.mapUser(payload)
-            : {
-                id: payload.sub || '',
-                email: payload.email as string | undefined,
-                name: payload.name as string | undefined,
-                roles: payload.roles as string[] | undefined,
-              }
+          user = await (jwtConfig.mapUser ?? payloadToUser)(payload)
           token = jwtToken
         }
       }
@@ -359,21 +366,20 @@ export function withAuth(
       await config.onSuccess(req, user)
     }
 
-    return handler(req, { user, token })
+    return handler(req, { ...(ctx as T), user, token })
   }
 }
 
 /**
  * Optional auth - doesn't fail if no auth present
  */
-export function withOptionalAuth(
-  handler: (
-    req: NextRequest,
-    ctx: { user: AuthUser | null; token?: string }
-  ) => Response | Promise<Response>,
+export function withOptionalAuth(handler: RouteHandler<{ user: AuthUser | null; token?: string }>, config: Omit<AuthConfig, 'rbac'>): (req: NextRequest, ctx?: unknown) => Promise<Response>
+export function withOptionalAuth<T>(handler: RouteHandler<T & { user: AuthUser | null; token?: string }>, config: Omit<AuthConfig, 'rbac'>): WrappedHandler<T>
+export function withOptionalAuth<T>(
+  handler: RouteHandler<T & { user: AuthUser | null; token?: string }>,
   config: Omit<AuthConfig, 'rbac'>
-): RouteHandler {
-  return async (req: NextRequest): Promise<Response> => {
+): WrappedHandler<T> {
+  return async (req, ctx) => {
     let user: AuthUser | null = null
     let token: string | undefined
 
@@ -386,14 +392,7 @@ export function withOptionalAuth(
       if (jwtToken) {
         const { payload, error } = await verifyJWT(jwtToken, jwtConfig)
         if (!error && payload) {
-          user = jwtConfig.mapUser
-            ? await jwtConfig.mapUser(payload)
-            : {
-                id: payload.sub || '',
-                email: payload.email as string | undefined,
-                name: payload.name as string | undefined,
-                roles: payload.roles as string[] | undefined,
-              }
+          user = await (jwtConfig.mapUser ?? payloadToUser)(payload)
           token = jwtToken
         }
       }
@@ -421,6 +420,6 @@ export function withOptionalAuth(
       }
     }
 
-    return handler(req, { user, token })
+    return handler(req, { ...(ctx as T), user, token })
   }
 }

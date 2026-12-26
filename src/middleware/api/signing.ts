@@ -29,7 +29,6 @@ export const DEFAULT_SIGNING_OPTIONS: Required<Omit<SigningOptions, 'secret' | '
     body: true,
     headers: [],
     timestamp: true,
-    nonce: false,
   },
   timestampTolerance: 300, // 5 minutes
 }
@@ -119,7 +118,24 @@ export function timingSafeEqual(a: string, b: string): boolean {
 // ============================================================================
 
 /**
+ * Sorted query string. Names and values are decoded here, so the characters that
+ * separate the parts have to stay encoded: `a=1%26b=2` is not `a=1&b=2`.
+ */
+function canonicalQuery(url: string): string {
+  return Array.from(new URL(url).searchParams.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([k, v]) => {
+      const name = k.replace(/[%&=\r\n]/g, c => encodeURIComponent(c))
+      const value = v.replace(/[%&\r\n]/g, c => encodeURIComponent(c))
+      return `${name}=${value}`
+    })
+    .join('&')
+}
+
+/**
  * Build canonical string for signing
+ *
+ * Throws when the body has to be signed but was already read.
  */
 export async function buildCanonicalString(
   req: NextRequest,
@@ -141,25 +157,14 @@ export async function buildCanonicalString(
 
   // Query string (sorted)
   if (components.query) {
-    const url = new URL(req.url)
-    const params = new URLSearchParams(url.search)
-    const sortedParams = Array.from(params.entries())
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([k, v]) => `${k}=${v}`)
-      .join('&')
-    parts.push(sortedParams)
+    parts.push(canonicalQuery(req.url))
   }
 
   // Request body
   if (components.body) {
-    try {
-      const cloned = req.clone()
-      const body = await cloned.text()
-      if (body) {
-        parts.push(body)
-      }
-    } catch {
-      // No body or error reading
+    const body = await req.clone().text()
+    if (body) {
+      parts.push(body)
     }
   }
 
@@ -180,10 +185,9 @@ export async function buildCanonicalString(
   }
 
   // Nonce
-  if (components.nonce) {
-    const nonceHeader = options.nonceHeader || 'x-nonce'
-    const nonce = req.headers.get(nonceHeader) || ''
-    parts.push(nonce)
+  const nonce = req.headers.get(options.nonceHeader || 'x-nonce')
+  if (components.nonce ?? nonce) {
+    parts.push(nonce || '')
   }
 
   return parts.join('\n')
@@ -256,13 +260,7 @@ export async function generateSignatureHeaders(
 
   // Query
   if (components.query) {
-    const parsedUrl = new URL(url)
-    const params = new URLSearchParams(parsedUrl.search)
-    const sortedParams = Array.from(params.entries())
-      .sort((a, b) => a[0].localeCompare(b[0]))
-      .map(([k, v]) => `${k}=${v}`)
-      .join('&')
-    parts.push(sortedParams)
+    parts.push(canonicalQuery(url))
   }
 
   // Body
@@ -278,7 +276,7 @@ export async function generateSignatureHeaders(
   }
 
   // Nonce
-  if (components.nonce && includeNonce) {
+  if (includeNonce && components.nonce !== false) {
     const nonce = generateNonce()
     headers[nonceHeader] = nonce
     parts.push(nonce)
@@ -325,6 +323,13 @@ export async function verifySignature(
     canonicalBuilder,
   } = options
 
+  if (!secret) {
+    return {
+      valid: false,
+      reason: 'Signing secret is not configured',
+    }
+  }
+
   // Get provided signature
   const providedSignature = req.headers.get(signatureHeader)
   if (!providedSignature) {
@@ -363,9 +368,17 @@ export async function verifySignature(
   }
 
   // Build canonical string
-  const canonical = canonicalBuilder
-    ? await canonicalBuilder(req, components)
-    : await buildCanonicalString(req, components, { timestampHeader, nonceHeader })
+  let canonical: string
+  try {
+    canonical = canonicalBuilder
+      ? await canonicalBuilder(req, components)
+      : await buildCanonicalString(req, components, { timestampHeader, nonceHeader })
+  } catch {
+    return {
+      valid: false,
+      reason: 'Request could not be read for signature verification',
+    }
+  }
 
   // Compute expected signature
   const computedSignature = await createHMAC(canonical, secret, algorithm, encoding)

@@ -1,8 +1,6 @@
-import type { NextRequest } from 'next/server'
+import type { RouteHandler, WrappedHandler } from '../../core/types'
 import type { SecurityHeadersConfig, SecurityHeadersPreset } from './types'
 import { buildHeaders, getPreset, PRESET_STRICT } from './builder'
-
-type RouteHandler = (req: NextRequest) => Response | Promise<Response>
 
 export interface WithSecurityHeadersOptions {
   /** Use a preset configuration */
@@ -75,10 +73,10 @@ function mergeConfigs(
  * })
  * ```
  */
-export function withSecurityHeaders(
-  handler: RouteHandler,
+export function withSecurityHeaders<T = unknown>(
+  handler: RouteHandler<T>,
   options: WithSecurityHeadersOptions = {}
-): RouteHandler {
+): WrappedHandler<T> {
   const { preset, config, override = false } = options
 
   // Get base config from preset or default to strict
@@ -92,8 +90,8 @@ export function withSecurityHeaders(
   // Pre-build headers for performance
   const securityHeaders = buildHeaders(baseConfig)
 
-  return async (req: NextRequest): Promise<Response> => {
-    const response = await handler(req)
+  return async (req, ctx) => {
+    const response = await handler(req, ctx as T)
 
     // Clone response to modify headers
     const newHeaders = new Headers(response.headers)

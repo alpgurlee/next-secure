@@ -63,6 +63,8 @@ export interface FieldRule {
   min?: number
   max?: number
   integer?: boolean
+  // Allowed values
+  enum?: readonly unknown[]
   // Array rules
   minItems?: number
   maxItems?: number
@@ -144,6 +146,8 @@ export interface SQLProtectionConfig {
   fields?: string[]
   deep?: boolean
   mode?: 'detect' | 'block' | 'sanitize'
+  /** Lowest severity that counts (default: medium, or low when mode is 'detect') */
+  minSeverity?: SQLDetection['severity']
   customPatterns?: RegExp[]
   allowList?: string[]
   onDetection?: (req: NextRequest, detections: SQLDetection[]) => Response | void | Promise<Response | void>

@@ -9,18 +9,13 @@ import type {
   APIProtectionResult,
   APISecurityError,
   APIProtectionPreset,
-  SigningOptions,
-  ReplayPreventionOptions,
-  TimestampOptions,
-  VersioningOptions,
-  IdempotencyOptions,
 } from './types'
 import { API_PROTECTION_PRESETS } from './types'
 import { verifySignature } from './signing'
 import { checkReplay, getGlobalNonceStore } from './replay'
 import { validateTimestamp } from './timestamp'
 import { validateVersion, addDeprecationHeaders } from './versioning'
-import { checkIdempotency, cacheResponse, createResponseFromCache, getGlobalIdempotencyStore } from './idempotency'
+import { checkIdempotency, withIdempotency as wrapIdempotency, getGlobalIdempotencyStore } from './idempotency'
 
 // ============================================================================
 // Combined API Protection
@@ -37,9 +32,13 @@ export async function checkAPIProtection(
     passed: true,
   }
 
+  // The nonce that is checked has to be the one that is signed
+  const nonceHeader =
+    (options.replay && options.replay.nonceHeader) || (options.signing && options.signing.nonceHeader) || undefined
+
   // 1. Timestamp validation (check first - fastest)
-  if (options.timestamp !== false) {
-    const timestampResult = validateTimestamp(req, options.timestamp as TimestampOptions)
+  if (options.timestamp) {
+    const timestampResult = validateTimestamp(req, options.timestamp)
     result.timestamp = timestampResult
 
     if (!timestampResult.valid) {
@@ -52,11 +51,27 @@ export async function checkAPIProtection(
     }
   }
 
-  // 2. Replay prevention (check early)
-  if (options.replay !== false) {
-    const replayOpts = options.replay as ReplayPreventionOptions
+  // 2. Signature verification
+  if (options.signing) {
+    const signingResult = await verifySignature(req, { ...options.signing, nonceHeader })
+    result.signing = signingResult
+
+    if (!signingResult.valid) {
+      result.passed = false
+      result.error = {
+        type: 'signing',
+        message: signingResult.reason || 'Invalid signature',
+      }
+      return result
+    }
+  }
+
+  // 3. Replay prevention (after the signature, so that forged requests cannot use up nonces)
+  if (options.replay) {
+    const replayOpts = options.replay
     const replayResult = await checkReplay(req, {
       ...replayOpts,
+      nonceHeader,
       store: replayOpts.store || getGlobalNonceStore(),
     })
     result.replay = replayResult
@@ -81,26 +96,9 @@ export async function checkAPIProtection(
     }
   }
 
-  // 3. Signature verification
-  if (options.signing !== false) {
-    const signingOpts = options.signing as SigningOptions
-    const signingResult = await verifySignature(req, signingOpts)
-    result.signing = signingResult
-
-    if (!signingResult.valid) {
-      result.passed = false
-      result.error = {
-        type: 'signing',
-        message: signingResult.reason || 'Invalid signature',
-      }
-      return result
-    }
-  }
-
   // 4. API versioning
-  if (options.versioning !== false) {
-    const versioningOpts = options.versioning as VersioningOptions
-    const versionResult = validateVersion(req, versioningOpts)
+  if (options.versioning) {
+    const versionResult = validateVersion(req, options.versioning)
     result.version = versionResult
 
     if (!versionResult.valid) {
@@ -115,8 +113,8 @@ export async function checkAPIProtection(
   }
 
   // 5. Idempotency (check last - may have side effects)
-  if (options.idempotency !== false) {
-    const idempotencyOpts = options.idempotency as IdempotencyOptions
+  if (options.idempotency) {
+    const idempotencyOpts = options.idempotency
     const idempotencyResult = await checkIdempotency(req, {
       ...idempotencyOpts,
       store: idempotencyOpts.store || getGlobalIdempotencyStore(),
@@ -125,15 +123,13 @@ export async function checkAPIProtection(
 
     // Error (invalid key format, etc.)
     if (idempotencyResult.reason && !idempotencyResult.isProcessing && !idempotencyResult.fromCache) {
-      if (idempotencyOpts.required) {
-        result.passed = false
-        result.error = {
-          type: 'idempotency',
-          message: idempotencyResult.reason,
-          details: { key: idempotencyResult.key },
-        }
-        return result
+      result.passed = false
+      result.error = {
+        type: 'idempotency',
+        message: idempotencyResult.reason,
+        details: { key: idempotencyResult.key },
       }
+      return result
     }
   }
 
@@ -191,62 +187,32 @@ export function withAPIProtection<T = unknown>(
       return handler(req, ctx)
     }
 
-    // Run all checks
-    const result = await checkAPIProtection(req, options)
+    const { idempotency, versioning } = options
+    const onError = options.onError || defaultErrorResponse
 
-    // Handle error
+    // Idempotency runs last, around the handler, because it has to hold a lock while it works
+    const result = await checkAPIProtection(req, { ...options, idempotency: false })
     if (!result.passed && result.error) {
-      const onError = options.onError || defaultErrorResponse
       return onError(result.error)
     }
 
-    // Handle idempotency cache hit
-    if (result.idempotency?.fromCache && result.idempotency.cachedResponse) {
-      const idempotencyOpts = options.idempotency as IdempotencyOptions
-      if (idempotencyOpts.onCacheHit) {
-        idempotencyOpts.onCacheHit(result.idempotency.key!, result.idempotency.cachedResponse)
-      }
-      return createResponseFromCache(result.idempotency.cachedResponse)
+    const run = async (request: NextRequest, context: T): Promise<Response> => {
+      const response = await handler(request, context)
+      if (result.version?.status !== 'deprecated' || !versioning) return response
+
+      const { version, sunsetDate } = result.version
+      versioning.onDeprecated?.(version!, sunsetDate)
+      return versioning.addDeprecationHeaders === false
+        ? response
+        : addDeprecationHeaders(response, version!, sunsetDate)
     }
 
-    // Handle idempotency conflict (concurrent request)
-    if (result.idempotency?.isProcessing) {
-      return new Response(
-        JSON.stringify({
-          error: 'Conflict',
-          message: 'Request with this idempotency key is currently being processed',
-          code: 'IDEMPOTENCY_CONFLICT',
-        }),
-        {
-          status: 409,
-          headers: { 'Content-Type': 'application/json' },
-        }
-      )
-    }
+    if (!idempotency) return run(req, ctx)
 
-    // Execute handler
-    let response = await handler(req, ctx)
-
-    // Add deprecation headers if needed
-    if (result.version?.status === 'deprecated') {
-      const versioningOpts = options.versioning as VersioningOptions
-      if (versioningOpts.addDeprecationHeaders !== false) {
-        response = addDeprecationHeaders(response, result.version.version!, result.version.sunsetDate)
-      }
-      if (versioningOpts.onDeprecated) {
-        versioningOpts.onDeprecated(result.version.version!, result.version.sunsetDate)
-      }
-    }
-
-    // Cache response for idempotency
-    if (result.idempotency?.key && options.idempotency !== false) {
-      const idempotencyOpts = options.idempotency as IdempotencyOptions
-      if (response.status >= 200 && response.status < 300) {
-        await cacheResponse(result.idempotency.key, req, response, idempotencyOpts)
-      }
-    }
-
-    return response
+    return wrapIdempotency(run, {
+      ...idempotency,
+      onError: idempotency.onError ?? (message => onError({ type: 'idempotency', message })),
+    })(req, ctx)
   }
 }
 
@@ -263,10 +229,9 @@ export function withAPIProtectionPreset<T = unknown>(
   overrides: Partial<APIProtectionOptions> = {}
 ): (req: NextRequest, ctx: T) => Promise<Response> {
   const presetConfig = API_PROTECTION_PRESETS[preset]
-  const mergedOptions: APIProtectionOptions = {
-    ...presetConfig,
-    ...overrides,
-  }
+  // An undefined override must not switch a check off
+  const given = Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined))
+  const mergedOptions: APIProtectionOptions = { ...presetConfig, ...given }
 
   // Handle nested options merging (only merge if both preset and override have objects, not false)
   if (presetConfig.signing && typeof presetConfig.signing === 'object' &&

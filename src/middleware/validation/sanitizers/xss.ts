@@ -96,19 +96,6 @@ function removeBlocks(str: string, open: RegExp, close: RegExp): string {
 }
 
 /**
- * Replace complete tags. Text after the last ">" has none, and scanning it from each "<"
- * would take quadratic time.
- */
-function replaceTags(
-  str: string,
-  pattern: RegExp,
-  replacer: (match: string, ...groups: string[]) => string
-): string {
-  const end = str.lastIndexOf('>') + 1
-  return str.slice(0, end).replace(pattern, replacer) + str.slice(end)
-}
-
-/**
  * HTML entities map
  */
 const HTML_ENTITIES: Record<string, string> = {
@@ -153,6 +140,9 @@ export function unescapeHtml(str: string): string {
 
 /**
  * Strip all HTML tags
+ *
+ * Returns plain text with decoded entities. Use sanitize() with mode 'strip' for text
+ * that is placed in HTML.
  */
 export function stripHtml(str: string): string {
   // Remove script and style content completely
@@ -160,7 +150,8 @@ export function stripHtml(str: string): string {
   result = removeBlocks(result, /<style[^>]*>/gi, /<\/style>/gi)
 
   // Remove all HTML tags
-  result = replaceTags(result, /<[^>]*>/g, () => '')
+  const end = result.lastIndexOf('>') + 1
+  result = result.slice(0, end).replace(/<[a-z/!?][^>]*>/gi, '') + result.slice(end)
 
   // Decode entities
   result = unescapeHtml(result)
@@ -225,8 +216,7 @@ export function sanitizeHtml(
   // Remove comments
   result = removeBlocks(result, /<!--/g, /-->/g)
 
-  // Process tags
-  result = replaceTags(result, /<\/?([a-z][a-z0-9]*)\b([^>]*)>/gi, (match, tagName, attributes) => {
+  const renderTag = (match: string, tagName: string, attributes: string): string => {
     const lowerTag = tagName.toLowerCase()
     const isClosing = match.startsWith('</')
 
@@ -269,15 +259,21 @@ export function sanitizeHtml(
 
     const attrStr = safeAttrs.length > 0 ? ' ' + safeAttrs.join(' ') : ''
     return `<${lowerTag}${attrStr}>`
-  })
-
-  // Final check for any remaining dangerous patterns
-  for (const pattern of DANGEROUS_PATTERNS) {
-    result = result.replace(pattern, '')
   }
 
-  // Removing a pattern can join the text around it into a new one
-  return hasDangerousPattern(result) ? escapeHtml(result) : result
+  // Rebuild the text from allowed tags only. Every other "<" is escaped, so the text around
+  // a removed tag cannot join into a new one
+  const escapeOpening = (text: string) => text.replace(/</g, '&lt;')
+  const tags = result.slice(0, result.lastIndexOf('>') + 1)
+  let output = ''
+  let position = 0
+
+  for (const match of tags.matchAll(/<\/?([a-z][a-z0-9]*)\b([^>]*)>/gi)) {
+    output += escapeOpening(result.slice(position, match.index)) + renderTag(match[0], match[1], match[2])
+    position = match.index + match[0].length
+  }
+
+  return output + escapeOpening(result.slice(position))
 }
 
 /**
@@ -325,7 +321,8 @@ export function sanitize(input: string, config: SanitizeConfig = {}): string {
       break
 
     case 'strip':
-      result = stripHtml(result)
+      // Decoded entities and unclosed tags must not be able to open a tag
+      result = stripHtml(result).replace(/<(?=[a-z/!?])/gi, '&lt;')
       break
 
     case 'allow-safe':

@@ -1,4 +1,3 @@
-import { webcrypto } from 'node:crypto'
 import type { JWTPayload, JWTConfig, AuthError } from './types'
 
 const encoder = new TextEncoder()
@@ -7,7 +6,7 @@ const decoder = new TextDecoder()
 /**
  * Base64URL decode
  */
-function base64UrlDecode(str: string): Uint8Array {
+function base64UrlDecode(str: string): Uint8Array<ArrayBuffer> {
   // Add padding if needed
   const pad = str.length % 4
   if (pad) {
@@ -88,7 +87,7 @@ async function verifyHMAC(
   secret: string,
   hash: string
 ): Promise<boolean> {
-  const key = await webcrypto.subtle.importKey(
+  const key = await crypto.subtle.importKey(
     'raw',
     encoder.encode(secret),
     { name: 'HMAC', hash },
@@ -96,7 +95,7 @@ async function verifyHMAC(
     ['verify']
   )
 
-  return webcrypto.subtle.verify('HMAC', key, signature, encoder.encode(data))
+  return crypto.subtle.verify('HMAC', key, signature as BufferSource, encoder.encode(data))
 }
 
 /**
@@ -117,7 +116,7 @@ async function importPublicKey(
   const keyUsages: KeyUsage[] = ['verify']
 
   if (algorithm.name === 'RSASSA-PKCS1-v1_5') {
-    return webcrypto.subtle.importKey(
+    return crypto.subtle.importKey(
       'spki',
       binaryDer,
       { name: algorithm.name, hash: algorithm.hash! },
@@ -127,7 +126,7 @@ async function importPublicKey(
   }
 
   if (algorithm.name === 'ECDSA') {
-    return webcrypto.subtle.importKey(
+    return crypto.subtle.importKey(
       'spki',
       binaryDer,
       { name: algorithm.name, namedCurve: algorithm.namedCurve! },
@@ -154,7 +153,7 @@ async function verifyAsymmetric(
     ? { name: 'ECDSA', hash: algorithm.hash! } as EcdsaParams
     : algorithm.name
 
-  return webcrypto.subtle.verify(params, key, signature, encoder.encode(data))
+  return crypto.subtle.verify(params, key, signature as BufferSource, encoder.encode(data))
 }
 
 /**

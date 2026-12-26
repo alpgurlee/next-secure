@@ -2,31 +2,20 @@
  * Core types for next-secure
  */
 
+import type { NextRequest } from 'next/server'
+
+export type { NextRequest }
+
 /**
- * Standard Next.js request type (compatible with App Router)
+ * Route handler written by the user. T is the second argument of the route, for example
+ * `{ params: Promise<{ id: string }> }`, extended by the middleware around it.
  */
-export interface NextRequest {
-  url: string
-  method: string
-  headers: Headers
-  ip?: string
-  geo?: {
-    city?: string
-    country?: string
-    region?: string
-    latitude?: string
-    longitude?: string
-  }
-  nextUrl: {
-    pathname: string
-    searchParams: URLSearchParams
-    href: string
-  }
-  json: () => Promise<unknown>
-  text: () => Promise<string>
-  formData: () => Promise<FormData>
-  clone: () => NextRequest
-}
+export type RouteHandler<T = unknown> = (req: NextRequest, ctx: T) => Response | Promise<Response>
+
+/**
+ * Route handler returned by a middleware
+ */
+export type WrappedHandler<T = unknown> = (req: NextRequest, ctx: T) => Promise<Response>
 
 /**
  * Security context passed to handlers

@@ -96,11 +96,23 @@ export class SlidingWindowAlgorithm implements RateLimitAlgorithmImpl {
       }
     }
 
-    // Increment current window counter
-    await store.increment(currentKey, windowMs)
+    // The next window still needs this counter, so it has to live for two windows
+    const { count } = await store.increment(currentKey, windowMs * 2)
+    const total = count + weightedCount - currentCount
+
+    // Double-check after increment (race condition protection)
+    if (total > limit) {
+      return {
+        limit,
+        remaining: 0,
+        reset,
+        limited: true,
+        retryAfter: Math.max(1, Math.ceil((windowEnd - now) / 1000)),
+      }
+    }
 
     // Calculate remaining
-    const remaining = Math.max(0, limit - weightedCount - 1)
+    const remaining = Math.max(0, limit - total)
 
     return {
       limit,

@@ -11,6 +11,7 @@ export class ExternalStore implements LogStore {
   private readonly flushInterval: number
   private readonly retryAttempts: number
   private readonly timeout: number
+  private readonly formatBody: NonNullable<ExternalStoreOptions['formatBody']>
 
   private buffer: AuditLogEntry[] = []
   private flushTimer: ReturnType<typeof setInterval> | null = null
@@ -27,6 +28,9 @@ export class ExternalStore implements LogStore {
     this.flushInterval = options.flushInterval || 5000 // 5 seconds
     this.retryAttempts = options.retryAttempts || 3
     this.timeout = options.timeout || 10000 // 10 seconds
+    this.formatBody =
+      options.formatBody ??
+      ((logs) => ({ logs, timestamp: new Date().toISOString(), count: logs.length }))
 
     // Start auto-flush timer
     if (this.flushInterval > 0) {
@@ -86,11 +90,7 @@ export class ExternalStore implements LogStore {
         const response = await fetch(this.endpoint, {
           method: 'POST',
           headers: this.headers,
-          body: JSON.stringify({
-            logs: entries.map(e => this.serialize(e)),
-            timestamp: new Date().toISOString(),
-            count: entries.length,
-          }),
+          body: JSON.stringify(this.formatBody(entries.map(e => this.serialize(e)))),
           signal: controller.signal,
         })
 
@@ -153,6 +153,7 @@ export function createDatadogStore(options: {
   apiKey: string
   site?: 'datadoghq.com' | 'datadoghq.eu' | 'us3.datadoghq.com' | 'us5.datadoghq.com'
   service?: string
+  environment?: string
   source?: string
   tags?: string[]
   batchSize?: number
@@ -160,6 +161,7 @@ export function createDatadogStore(options: {
 }): ExternalStore {
   const site = options.site || 'datadoghq.com'
   const endpoint = `https://http-intake.logs.${site}/api/v2/logs`
+  const tags = [...(options.environment ? [`env:${options.environment}`] : []), ...(options.tags ?? [])]
 
   return new ExternalStore({
     endpoint,
@@ -169,6 +171,13 @@ export function createDatadogStore(options: {
     },
     batchSize: options.batchSize || 100,
     flushInterval: options.flushInterval || 5000,
+    formatBody: (logs) =>
+      logs.map((log) => ({
+        ...log,
+        service: options.service,
+        ddsource: options.source ?? 'nextjs-secure',
+        ddtags: tags.join(','),
+      })),
   })
 }
 

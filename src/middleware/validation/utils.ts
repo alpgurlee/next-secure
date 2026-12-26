@@ -248,6 +248,18 @@ export function validateField(value: unknown, rule: FieldRule, fieldName: string
       break
   }
 
+  // Query and form values are strings, also for numbers
+  const isAllowed = (allowed: unknown) =>
+    allowed === value || (typeof allowed !== 'string' && String(allowed) === value)
+  if (rule.enum && !rule.enum.some(isAllowed)) {
+    return {
+      field: fieldName,
+      code: 'invalid_enum',
+      message: rule.message || `${fieldName} must be one of: ${rule.enum.join(', ')}`,
+      received: value,
+    }
+  }
+
   // Custom validation
   if (rule.custom) {
     const result = rule.custom(value)
@@ -350,6 +362,13 @@ export function setByPath(obj: Record<string, unknown>, path: string, value: unk
   }
 
   current[parts[parts.length - 1]] = value
+}
+
+/**
+ * Name of the field at a path. Items of a list belong to the list: `user.tags[0]` is `tags`
+ */
+export function getFieldName(path: string): string {
+  return path.replace(/\[\d+\]/g, '').split('.').pop() || path
 }
 
 /**

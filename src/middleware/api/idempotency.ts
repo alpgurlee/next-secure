@@ -10,7 +10,7 @@ import type { IdempotencyStore, CachedResponse, IdempotencyOptions, IdempotencyR
 // Default Configuration
 // ============================================================================
 
-export const DEFAULT_IDEMPOTENCY_OPTIONS: Required<Omit<IdempotencyOptions, 'store' | 'validateKey' | 'onError' | 'skip' | 'onCacheHit'>> = {
+export const DEFAULT_IDEMPOTENCY_OPTIONS: Required<Omit<IdempotencyOptions, 'store' | 'scope' | 'validateKey' | 'onError' | 'skip' | 'onCacheHit'>> = {
   keyHeader: 'idempotency-key',
   ttl: 86400000, // 24 hours
   required: false,
@@ -104,12 +104,13 @@ export class MemoryIdempotencyStore implements IdempotencyStore {
   }
 
   async startProcessing(key: string, timeout: number): Promise<boolean> {
-    // Check if already processing
-    if (await this.isProcessing(key)) {
+    // No await between the check and the lock, or two requests could both get it
+    const now = Date.now()
+    const entry = this.processing.get(key)
+    if (entry && now <= entry.expiresAt) {
       return false
     }
 
-    const now = Date.now()
     this.processing.set(key, {
       startedAt: now,
       expiresAt: now + timeout,
@@ -249,25 +250,31 @@ export function isValidIdempotencyKey(
 
 /**
  * Create cache key from idempotency key and request hash
+ *
+ * Throws when the body has to be hashed but was already read: leaving it out
+ * would give the same request two different keys.
  */
 export async function createCacheKey(
   idempotencyKey: string,
   req: NextRequest,
-  hashBody: boolean = true
+  hashBody: boolean = true,
+  scope?: string
 ): Promise<string> {
-  const parts = [idempotencyKey, req.method, new URL(req.url).pathname]
+  const url = new URL(req.url)
+  const parts = [idempotencyKey, req.method, url.pathname + url.search]
 
   if (hashBody) {
-    try {
-      const cloned = req.clone()
-      const body = await cloned.text()
-      if (body) {
-        const bodyHash = await hashRequestBody(body)
-        parts.push(bodyHash)
-      }
-    } catch {
-      // Ignore body hash errors
+    if (req.bodyUsed) {
+      throw new Error('Idempotency: the request body was already read')
     }
+    const body = await req.clone().text()
+    if (body) {
+      parts.push(await hashRequestBody(body))
+    }
+  }
+
+  if (scope !== undefined) {
+    parts.push(`scope=${await hashRequestBody(scope)}`)
   }
 
   return parts.join(':')
@@ -303,6 +310,7 @@ export async function checkIdempotency(
     minKeyLength = DEFAULT_IDEMPOTENCY_OPTIONS.minKeyLength,
     maxKeyLength = DEFAULT_IDEMPOTENCY_OPTIONS.maxKeyLength,
     hashRequestBody: hashBody = DEFAULT_IDEMPOTENCY_OPTIONS.hashRequestBody,
+    scope,
     validateKey,
   } = options
 
@@ -360,13 +368,14 @@ export async function checkIdempotency(
   }
 
   // Create cache key
-  const cacheKey = await createCacheKey(key, req, hashBody)
+  const cacheKey = await createCacheKey(key, req, hashBody, await scope?.(req))
 
   // Check cache
   const cached = await store.get(cacheKey)
   if (cached) {
     return {
       key,
+      cacheKey,
       fromCache: true,
       cachedResponse: cached,
       isProcessing: false,
@@ -378,6 +387,7 @@ export async function checkIdempotency(
 
   return {
     key,
+    cacheKey,
     fromCache: false,
     isProcessing,
     reason: isProcessing ? 'Request is currently being processed' : undefined,
@@ -390,6 +400,8 @@ export async function checkIdempotency(
 
 /**
  * Cache response for idempotency key
+ *
+ * The request body must not have been read yet, see createCacheKey.
  */
 export async function cacheResponse(
   key: string,
@@ -401,11 +413,21 @@ export async function cacheResponse(
     store = getGlobalIdempotencyStore(),
     ttl = DEFAULT_IDEMPOTENCY_OPTIONS.ttl,
     hashRequestBody: hashBody = DEFAULT_IDEMPOTENCY_OPTIONS.hashRequestBody,
+    scope,
   } = options
 
-  // Create cache key
-  const cacheKey = await createCacheKey(key, req, hashBody)
+  await storeResponse(await createCacheKey(key, req, hashBody, await scope?.(req)), response, store, ttl)
+}
 
+/**
+ * Store a response under its final cache key and release the lock
+ */
+async function storeResponse(
+  cacheKey: string,
+  response: Response,
+  store: IdempotencyStore,
+  ttl: number
+): Promise<void> {
   // Clone response to read body
   const cloned = response.clone()
   const body = await cloned.text()
@@ -440,7 +462,7 @@ export function createResponseFromCache(cached: CachedResponse): Response {
   headers.set('x-idempotency-replayed', 'true')
   headers.set('x-idempotency-cached-at', new Date(cached.cachedAt).toISOString())
 
-  return new Response(cached.body, {
+  return new Response(cached.status === 204 || cached.status === 205 ? null : cached.body, {
     status: cached.status,
     headers,
   })
@@ -514,8 +536,8 @@ export function withIdempotency<T = unknown>(
 
     const {
       store = getGlobalIdempotencyStore(),
+      ttl = DEFAULT_IDEMPOTENCY_OPTIONS.ttl,
       methods = DEFAULT_IDEMPOTENCY_OPTIONS.methods,
-      hashRequestBody: hashBody = DEFAULT_IDEMPOTENCY_OPTIONS.hashRequestBody,
       lockTimeout = DEFAULT_IDEMPOTENCY_OPTIONS.lockTimeout,
       waitForLock: shouldWait = DEFAULT_IDEMPOTENCY_OPTIONS.waitForLock,
       maxWaitTime = DEFAULT_IDEMPOTENCY_OPTIONS.maxWaitTime,
@@ -530,67 +552,41 @@ export function withIdempotency<T = unknown>(
     }
 
     // Check idempotency
-    const result = await checkIdempotency(req, options)
+    const { user, token } = (ctx ?? {}) as { user?: { id?: unknown } | null; token?: string }
+    // Without an id, use whatever else identifies the caller rather than a shared key
+    const caller = user && String(user.id || JSON.stringify([user, token]))
+    const scope = options.scope ?? (caller ? () => caller : undefined)
+    const { key, cacheKey, reason, isProcessing, cachedResponse } = await checkIdempotency(req, {
+      ...options,
+      store,
+      scope,
+    })
 
     // Handle errors
-    if (result.reason && !result.isProcessing) {
+    if (reason && !isProcessing) {
       const errorHandler = onError || defaultErrorResponse
-      return errorHandler(result.reason)
-    }
-
-    // Return cached response
-    if (result.fromCache && result.cachedResponse) {
-      if (onCacheHit) {
-        onCacheHit(result.key!, result.cachedResponse)
-      }
-      return createResponseFromCache(result.cachedResponse)
+      return errorHandler(reason)
     }
 
     // No key provided and not required
-    if (!result.key) {
+    if (!key || !cacheKey) {
       return handler(req, ctx)
     }
 
-    // Create cache key for lock
-    const cacheKey = await createCacheKey(result.key, req, hashBody)
-
-    // Handle concurrent request
-    if (result.isProcessing) {
-      if (shouldWait) {
-        const cached = await waitForLock(store, cacheKey, maxWaitTime)
-        if (cached) {
-          if (onCacheHit) {
-            onCacheHit(result.key, cached)
-          }
-          return createResponseFromCache(cached)
-        }
-      }
-
-      return new Response(
-        JSON.stringify({
-          error: 'Conflict',
-          message: 'Request with this idempotency key is currently being processed',
-          code: 'IDEMPOTENCY_CONFLICT',
-        }),
-        {
-          status: 409,
-          headers: { 'Content-Type': 'application/json' },
-        }
-      )
+    const replay = (cached: CachedResponse): Response => {
+      onCacheHit?.(key, cached)
+      return createResponseFromCache(cached)
     }
 
-    // Acquire processing lock
-    const acquired = await store.startProcessing(cacheKey, lockTimeout)
-    if (!acquired) {
-      // Race condition - another request got the lock
-      if (shouldWait) {
-        const cached = await waitForLock(store, cacheKey, maxWaitTime)
-        if (cached) {
-          if (onCacheHit) {
-            onCacheHit(result.key, cached)
-          }
-          return createResponseFromCache(cached)
-        }
+    if (cachedResponse) {
+      return replay(cachedResponse)
+    }
+
+    // Another request holds the lock
+    if (isProcessing || !(await store.startProcessing(cacheKey, lockTimeout))) {
+      const cached = shouldWait ? await waitForLock(store, cacheKey, maxWaitTime) : null
+      if (cached) {
+        return replay(cached)
       }
 
       return new Response(
@@ -607,22 +603,22 @@ export function withIdempotency<T = unknown>(
     }
 
     try {
-      // Execute handler
+      // Another request may have finished between the cache check and the lock
+      const finished = await store.get(cacheKey)
+      if (finished) {
+        return replay(finished)
+      }
+
       const response = await handler(req, ctx)
 
       // Cache response (only for successful responses 2xx)
       if (response.status >= 200 && response.status < 300) {
-        await cacheResponse(result.key, req, response, options)
-      } else {
-        // End processing without caching for error responses
-        await store.endProcessing(cacheKey)
+        await storeResponse(cacheKey, response, store, ttl)
       }
 
       return response
-    } catch (error) {
-      // End processing lock on error
+    } finally {
       await store.endProcessing(cacheKey)
-      throw error
     }
   }
 }

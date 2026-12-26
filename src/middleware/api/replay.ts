@@ -80,6 +80,15 @@ export class MemoryNonceStore implements NonceStore {
     })
   }
 
+  async add(nonce: string, ttl: number): Promise<boolean> {
+    const entry = this.nonces.get(nonce)
+    if (entry && Date.now() <= entry.expiresAt) return false
+
+    // set() stores before its first await, so nothing can run in between
+    await this.set(nonce, ttl)
+    return true
+  }
+
   async cleanup(): Promise<void> {
     const now = Date.now()
     for (const [nonce, entry] of this.nonces.entries()) {
@@ -269,8 +278,8 @@ export async function checkReplay(
   }
 
   // Check if nonce has been used
-  const exists = await store.exists(nonce)
-  if (exists) {
+  const isNew = store.add ? await store.add(nonce, ttl) : !(await store.exists(nonce))
+  if (!isNew) {
     return {
       isReplay: true,
       nonce,
@@ -278,8 +287,9 @@ export async function checkReplay(
     }
   }
 
-  // Store the nonce
-  await store.set(nonce, ttl)
+  if (!store.add) {
+    await store.set(nonce, ttl)
+  }
 
   return {
     isReplay: false,

@@ -85,10 +85,11 @@ export const GET = withRateLimit(
 // app/api/admin/users/route.ts
 import { withRateLimit, withJWT, withRoles, withValidation, withAuditLog } from 'nextjs-secure'
 import { MemoryStore } from 'nextjs-secure/audit'
+import type { CustomSchema } from 'nextjs-secure'
 
 const auditStore = new MemoryStore({ maxEntries: 1000 })
 
-const schema = {
+const schema: CustomSchema = {
   email: { type: 'email', required: true },
   role: { type: 'string', enum: ['user', 'admin'] }
 }
@@ -100,7 +101,7 @@ export const POST = withAuditLog(
         withValidation(
           async (req, ctx) => {
             // ctx.user = authenticated user
-            // ctx.validated = validated body
+            // ctx.validated.body = validated body
             return Response.json({ success: true })
           },
           { body: schema }
@@ -175,6 +176,8 @@ export const GET = withRateLimit(handler, {
 })
 ```
 
+Token buckets are kept in memory, also when a Redis or Upstash store is set.
+
 ### Storage Backends
 
 #### Memory Store (Default)
@@ -208,8 +211,8 @@ export const GET = withRateLimit(handler, { limit: 100, window: '15m', store })
 import { withRateLimit, createUpstashStore } from 'nextjs-secure/rate-limit'
 
 const store = createUpstashStore({
-  url: process.env.UPSTASH_REDIS_REST_URL,
-  token: process.env.UPSTASH_REDIS_REST_TOKEN,
+  url: process.env.UPSTASH_REDIS_REST_URL!,
+  token: process.env.UPSTASH_REDIS_REST_TOKEN!,
 })
 
 export const GET = withRateLimit(handler, { limit: 100, window: '15m', store })
@@ -506,9 +509,10 @@ Validate and sanitize user input to prevent attacks.
 
 ```typescript
 import { withValidation } from 'nextjs-secure/validation'
+import type { CustomSchema } from 'nextjs-secure/validation'
 
 // Built-in schema
-const schema = {
+const schema: CustomSchema = {
   email: { type: 'email', required: true },
   password: { type: 'string', minLength: 8, maxLength: 100 },
   age: { type: 'number', min: 18, max: 120 },
@@ -549,7 +553,7 @@ const clean = sanitize(userInput, {
 })
 
 // Detection only
-const { hasXSS, matches } = detectXSS(input)
+const hasXSS = detectXSS(input) // true or false
 ```
 
 ### SQL Injection Protection
@@ -564,8 +568,8 @@ export const POST = withSQLProtection(handler, {
 })
 
 // Manual detection
-const result = detectSQLInjection(input)
-// { hasSQLi: true, severity: 'high', patterns: ['UNION SELECT'] }
+const detections = detectSQLInjection(input)
+// [{ field: '', value: input, pattern: 'UNION SELECT attack', severity: 'high' }]
 
 // Simple check
 if (hasSQLInjection(input)) {
@@ -580,13 +584,13 @@ import { validatePath, sanitizePath, sanitizeFilename } from 'nextjs-secure/vali
 
 // Validate path
 const result = validatePath(userPath, {
-  basePath: '/uploads',
+  allowedPrefixes: ['uploads/'],
   allowedExtensions: ['.jpg', '.png'],
   maxDepth: 3,
 })
 
 if (!result.valid) {
-  console.log(result.reason) // 'traversal_detected', 'invalid_extension', etc.
+  console.log(result.reason) // 'Path contains traversal sequences', etc.
 }
 
 // Sanitize
@@ -673,7 +677,7 @@ const consoleStore = new ConsoleStore({ colorize: true, level: 'info' })
 
 // Datadog (production)
 const datadogStore = createDatadogStore({
-  apiKey: process.env.DATADOG_API_KEY,
+  apiKey: process.env.DATADOG_API_KEY!,
   service: 'my-api',
   environment: 'production',
 })
@@ -905,30 +909,30 @@ import { withCaptchaProtection, verifyCaptcha } from 'nextjs-secure/bot'
 
 // reCAPTCHA v3
 export const POST = withCaptchaProtection(handler, {
-  provider: 'recaptcha-v3',
-  siteKey: process.env.RECAPTCHA_SITE_KEY,
-  secretKey: process.env.RECAPTCHA_SECRET_KEY,
+  provider: 'recaptcha',
+  siteKey: process.env.RECAPTCHA_SITE_KEY!,
+  secretKey: process.env.RECAPTCHA_SECRET_KEY!,
   threshold: 0.5,
 })
 
 // hCaptcha
 export const POST = withCaptchaProtection(handler, {
   provider: 'hcaptcha',
-  siteKey: process.env.HCAPTCHA_SITE_KEY,
-  secretKey: process.env.HCAPTCHA_SECRET_KEY,
+  siteKey: process.env.HCAPTCHA_SITE_KEY!,
+  secretKey: process.env.HCAPTCHA_SECRET_KEY!,
 })
 
 // Cloudflare Turnstile
 export const POST = withCaptchaProtection(handler, {
   provider: 'turnstile',
-  siteKey: process.env.TURNSTILE_SITE_KEY,
-  secretKey: process.env.TURNSTILE_SECRET_KEY,
+  siteKey: process.env.TURNSTILE_SITE_KEY!,
+  secretKey: process.env.TURNSTILE_SECRET_KEY!,
 })
 
 // Manual verification
 const result = await verifyCaptcha(token, {
-  provider: 'recaptcha-v3',
-  secretKey: process.env.RECAPTCHA_SECRET_KEY,
+  provider: 'recaptcha',
+  secretKey: process.env.RECAPTCHA_SECRET_KEY!,
 })
 ```
 
@@ -979,7 +983,7 @@ import { withRequestSigning, generateSignature } from 'nextjs-secure/api'
 
 // Server: Verify signed requests
 export const POST = withRequestSigning(handler, {
-  secret: process.env.API_SECRET,
+  secret: process.env.API_SECRET!,
   algorithm: 'sha256', // or 'sha512'
   timestampTolerance: 300, // 5 minutes
 })
@@ -1001,11 +1005,13 @@ fetch('/api/data', {
 })
 ```
 
+When the request has an `x-nonce` header, the nonce is part of the signature.
+
 ### Custom Signing Components
 
 ```typescript
 export const POST = withRequestSigning(handler, {
-  secret: process.env.API_SECRET,
+  secret: process.env.API_SECRET!,
   components: {
     method: true,
     path: true,
@@ -1025,7 +1031,7 @@ Prevent replay attacks using nonces.
 ```typescript
 import { withReplayPrevention, MemoryNonceStore, generateNonce } from 'nextjs-secure/api'
 
-const store = new MemoryNonceStore({ maxSize: 10000, ttl: 300000 })
+const store = new MemoryNonceStore({ maxSize: 10000 })
 
 // Server: Block replay attacks
 export const POST = withReplayPrevention(handler, {
@@ -1108,7 +1114,7 @@ export const POST = withIdempotency(handler, {
   ttl: 86400000, // 24 hours
   required: true,
   keyHeader: 'idempotency-key',
-  hashRequestBody: true, // Detect body mismatches
+  hashRequestBody: true, // The same key with another body is a new request
 })
 
 // Client: Use idempotency key
@@ -1130,7 +1136,7 @@ import { withAPIProtection, withAPIProtectionPreset } from 'nextjs-secure/api'
 // Full configuration
 export const POST = withAPIProtection(handler, {
   signing: {
-    secret: process.env.API_SECRET,
+    secret: process.env.API_SECRET!,
     algorithm: 'sha256',
   },
   replay: {
@@ -1154,8 +1160,8 @@ export const POST = withAPIProtection(handler, {
 // Presets
 export const POST = withAPIProtectionPreset(handler, 'basic')    // Minimal
 export const POST = withAPIProtectionPreset(handler, 'standard') // Balanced
-export const POST = withAPIProtectionPreset(handler, 'strict')   // Maximum
-export const POST = withAPIProtectionPreset(handler, 'financial') // Banking/Payment
+export const POST = withAPIProtectionPreset(handler, 'strict', { signing: { secret: process.env.API_SECRET! } }) // Maximum
+export const POST = withAPIProtectionPreset(handler, 'financial', { signing: { secret: process.env.API_SECRET! } }) // Banking/Payment
 ```
 
 ### Preset Comparison
@@ -1165,8 +1171,9 @@ export const POST = withAPIProtectionPreset(handler, 'financial') // Banking/Pay
 | Signing | ❌ | ❌ | SHA-256 | SHA-512 |
 | Replay Prevention | ❌ | ✅ (5min) | ✅ (5min) | ✅ (24h) |
 | Timestamp Validation | ✅ (10min) | ✅ (5min) | ✅ (5min) | ✅ (1min) |
-| Idempotency | ❌ | ❌ | ✅ (1h) | ✅ (24h) |
-| Versioning | ❌ | ❌ | ✅ | ✅ |
+| Idempotency | ❌ | Optional key | ✅ (24h) | ✅ (7 days) |
+
+Presets do not check versions, pass `versioning` to add that.
 
 ---
 
@@ -1196,6 +1203,9 @@ const ip = getClientIp(request, {
   customHeaders: ['x-custom-ip'],
 })
 
+// Behind Cloudflare, name its header. Anyone can send it when the site is not behind Cloudflare
+const cloudflareIp = getClientIp(request, { customHeaders: ['cf-connecting-ip'] })
+
 // Anonymize for GDPR
 anonymizeIp('192.168.1.100')  // '192.168.1.xxx'
 
@@ -1216,8 +1226,8 @@ isLocalhost('127.0.0.1')      // true
 | `withRateLimit(handler, config)` | Wrap handler with rate limiting |
 | `createRateLimiter(config)` | Create reusable rate limiter |
 | `checkRateLimit(request, config)` | Manual rate limit check |
-| `getRateLimitStatus(key, config)` | Get current status without incrementing |
-| `resetRateLimit(key, config)` | Reset rate limit for key |
+| `getRateLimitStatus(type, id, { window })` | Get current status without incrementing |
+| `resetRateLimit(type, id, { window })` | Reset rate limit for a client |
 
 ### CSRF
 
@@ -1343,17 +1353,18 @@ export const securityTracker = createSecurityTracker({ store: auditStore })
 // app/api/users/route.ts
 import { withJWT, withRoles } from 'nextjs-secure/auth'
 import { withValidation } from 'nextjs-secure/validation'
+import type { CustomSchema } from 'nextjs-secure/validation'
 import { withAuditLog } from 'nextjs-secure/audit'
 import { apiLimiter, auditStore, securityTracker } from '@/lib/security'
 
-const createUserSchema = {
+const createUserSchema: CustomSchema = {
   email: { type: 'email', required: true },
   name: { type: 'string', minLength: 2, maxLength: 100 },
   role: { type: 'string', enum: ['user', 'admin'] },
 }
 
 async function createUser(req, ctx) {
-  const { email, name, role } = ctx.validated
+  const { email, name, role } = ctx.validated.body
   const user = await db.users.create({ email, name, role })
   return Response.json(user, { status: 201 })
 }
@@ -1382,8 +1393,8 @@ export const POST = withAuditLog(
 import { createRateLimiter, createUpstashStore } from 'nextjs-secure/rate-limit'
 
 const store = createUpstashStore({
-  url: process.env.UPSTASH_REDIS_REST_URL,
-  token: process.env.UPSTASH_REDIS_REST_TOKEN,
+  url: process.env.UPSTASH_REDIS_REST_URL!,
+  token: process.env.UPSTASH_REDIS_REST_TOKEN!,
 })
 
 const freeLimiter = createRateLimiter({
@@ -1406,6 +1417,16 @@ export async function GET(req) {
   return limiter(handler)(req)
 }
 ```
+
+---
+
+## Upgrading to 0.8.2
+
+- **Client IP:** `x-real-ip` and `x-forwarded-for` now come before vendor headers such as `cf-connecting-ip`. If Cloudflare sits in front of Vercel or nginx, use `identifier: (req) => getClientIp(req, { customHeaders: ['cf-connecting-ip'] })`.
+- **Request signing:** a nonce in the request is now signed, and `%`, `&` and line breaks inside query values stay encoded. Update clients that build the signature themselves.
+- **Idempotency:** cached responses belong to `ctx.user.id` when an auth middleware runs first. Use `scope` for anything else.
+- **File uploads:** a file is rejected when its type has a known signature and the content does not start with it.
+- **sanitize:** `allow-safe` escapes every `<` that is not part of an allowed tag, `strip` escapes what could still open a tag.
 
 ---
 

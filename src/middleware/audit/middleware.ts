@@ -1,13 +1,12 @@
 import type { NextRequest } from 'next/server'
+import type { RouteHandler, WrappedHandler } from '../../core/types'
 import type {
   AuditConfig,
   RequestLogEntry,
   LogLevel,
   PIIConfig,
 } from './types'
-import { redactObject, redactHeaders, redactQuery, DEFAULT_PII_FIELDS } from './redaction'
-
-type RouteHandler = (req: NextRequest) => Response | Promise<Response>
+import { redactObject, redactHeaders, redactQuery, redactUrl, DEFAULT_PII_FIELDS } from './redaction'
 
 /**
  * Generate unique request ID
@@ -117,10 +116,10 @@ function shouldSkip(
 /**
  * Audit logging middleware
  */
-export function withAuditLog(
-  handler: RouteHandler,
+export function withAuditLog<T = unknown>(
+  handler: RouteHandler<T>,
   config: AuditConfig
-): RouteHandler {
+): WrappedHandler<T> {
   const {
     enabled = true,
     store,
@@ -153,15 +152,15 @@ export function withAuditLog(
     mode: 'mask',
   }
 
-  return async (req: NextRequest): Promise<Response> => {
+  return async (req, ctx) => {
     // Check if logging is enabled
     if (!enabled) {
-      return handler(req)
+      return handler(req, ctx as T)
     }
 
     // Check skip condition
     if (skip && await skip(req)) {
-      return handler(req)
+      return handler(req, ctx as T)
     }
 
     const startTime = Date.now()
@@ -174,7 +173,7 @@ export function withAuditLog(
     let requestInfo: RequestLogEntry['request'] = {
       id: requestId,
       method: req.method,
-      url: req.url,
+      url: includeSettings.query ? redactUrl(req.url, piiConfig) : url.origin + url.pathname,
       path: url.pathname,
     }
 
@@ -216,7 +215,7 @@ export function withAuditLog(
     let error: Error | undefined
 
     try {
-      response = await handler(req)
+      response = await handler(req, ctx as T)
     } catch (err) {
       error = err instanceof Error ? err : new Error(String(err))
       // Re-throw to let error propagate
@@ -284,26 +283,26 @@ export function withAuditLog(
  */
 export function createAuditMiddleware(
   config: Partial<AuditConfig> & { store: AuditConfig['store'] }
-): (handler: RouteHandler) => RouteHandler {
-  return (handler: RouteHandler) => withAuditLog(handler, config as AuditConfig)
+): <T = unknown>(handler: RouteHandler<T>) => WrappedHandler<T> {
+  return <T>(handler: RouteHandler<T>) => withAuditLog(handler, config as AuditConfig)
 }
 
 /**
  * Request logger that adds request ID to response headers
  */
-export function withRequestId(
-  handler: RouteHandler,
+export function withRequestId<T = unknown>(
+  handler: RouteHandler<T>,
   options: {
     headerName?: string
     generateId?: () => string
   } = {}
-): RouteHandler {
+): WrappedHandler<T> {
   const { headerName = 'x-request-id', generateId = generateRequestId } = options
 
-  return async (req: NextRequest): Promise<Response> => {
+  return async (req, ctx) => {
     const requestId = req.headers.get(headerName) || generateId()
 
-    const response = await handler(req)
+    const response = await handler(req, ctx as T)
 
     // Clone response to add header
     const newResponse = new Response(response.body, {
@@ -321,19 +320,19 @@ export function withRequestId(
 /**
  * Simple request timing middleware
  */
-export function withTiming(
-  handler: RouteHandler,
+export function withTiming<T = unknown>(
+  handler: RouteHandler<T>,
   options: {
     headerName?: string
     log?: boolean
   } = {}
-): RouteHandler {
+): WrappedHandler<T> {
   const { headerName = 'x-response-time', log = false } = options
 
-  return async (req: NextRequest): Promise<Response> => {
+  return async (req, ctx) => {
     const start = Date.now()
 
-    const response = await handler(req)
+    const response = await handler(req, ctx as T)
 
     const duration = Date.now() - start
 

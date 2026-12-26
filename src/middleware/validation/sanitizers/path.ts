@@ -223,14 +223,17 @@ export function sanitizePath(
   // Remove null bytes
   result = result.replace(/\0/g, '').replace(/%00/g, '')
 
-  // Remove traversal sequences
-  result = result.replace(/\.\.\//g, '').replace(/\.\.\\/g, '')
+  // Limit length
+  if (result.length > maxLength) {
+    result = result.slice(0, maxLength)
+  }
 
-  // Remove leading slashes if not allowed absolute
+  // Remove ".." segments. Whole segments, so that nothing can join into a new one
+  result = result.replace(/(^|[\\/])\.\.(?=[\\/]|$)/g, '$1')
+
+  // Remove leading slashes and drive letters if not allowed absolute, with any ".." behind them
   if (!config.allowAbsolute) {
-    result = result.replace(/^\/+/, '')
-    result = result.replace(/^[a-zA-Z]:/, '')
-    result = result.replace(/^\\\\/, '')
+    result = result.replace(/^(?:[\\/]|[a-zA-Z]:|\.\.(?=[\\/]|$))+/, '')
   }
 
   // Remove double slashes
@@ -238,11 +241,6 @@ export function sanitizePath(
 
   // Remove trailing slashes
   result = result.replace(/\/+$/, '')
-
-  // Limit length
-  if (result.length > maxLength) {
-    result = result.slice(0, maxLength)
-  }
 
   return result
 }

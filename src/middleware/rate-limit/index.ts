@@ -47,6 +47,8 @@ export type {
 
 // Stores
 export { MemoryStore, createMemoryStore, getGlobalMemoryStore } from './stores/memory'
+export { RedisStore, createRedisStore, createRedisStoreFromUrl } from './stores/redis'
+export { UpstashStore, createUpstashStore, createUpstashStoreFromEnv } from './stores/upstash'
 
 // Algorithms
 export {

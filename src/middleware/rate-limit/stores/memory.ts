@@ -124,10 +124,14 @@ export class MemoryStore implements RateLimitStore {
   }
 
   /**
-   * Reset the counter for a key
+   * Reset the counter for a key, in every window
    */
   async reset(key: string): Promise<void> {
-    this.store.delete(key)
+    for (const stored of this.store.keys()) {
+      if (stored === key || stored.startsWith(`${key}:`)) {
+        this.store.delete(stored)
+      }
+    }
   }
 
   /**

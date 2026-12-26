@@ -57,6 +57,22 @@ describe('getClientIp', () => {
     expect(getClientIp(req)).toBe('1.1.1.1')
   })
 
+  it('should prefer x-real-ip and x-forwarded-for over vendor headers', () => {
+    const headers = { 'x-real-ip': '1.1.1.1', 'cf-connecting-ip': '9.9.9.9', 'true-client-ip': '8.8.8.8' }
+    expect(getClientIp(createMockRequest({ headers }))).toBe('1.1.1.1')
+  })
+
+  it('should trust cf-connecting-ip when Cloudflare also added it to x-forwarded-for', () => {
+    const headers = { 'x-forwarded-for': '6.6.6.6, 2.2.2.2', 'x-real-ip': '7.7.7.7', 'cf-connecting-ip': '2.2.2.2' }
+    expect(getClientIp(createMockRequest({ headers }))).toBe('2.2.2.2')
+  })
+
+  it('should read a full IPv6 address', () => {
+    const ip = '2001:db8:85a3:1:1:8a2e:370:7334'
+    expect(getClientIp(createMockRequest({ headers: { 'x-forwarded-for': ip } }))).toBe(ip)
+    expect(normalizeIp(`[${ip}]:8080`)).toBe(ip)
+  })
+
   it('should return fallback when trustProxy is false', () => {
     const req = createMockRequest({
       headers: { 'x-forwarded-for': '1.1.1.1' },

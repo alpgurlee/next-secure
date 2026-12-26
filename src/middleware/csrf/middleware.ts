@@ -1,8 +1,7 @@
 import type { NextRequest } from 'next/server'
+import type { RouteHandler, WrappedHandler } from '../../core/types'
 import type { CSRFConfig, CSRFCookieOptions } from './types'
 import { createToken, verifyToken, tokensMatch } from './token'
-
-type RouteHandler = (req: NextRequest) => Response | Promise<Response>
 
 const DEFAULT_COOKIE: CSRFCookieOptions = {
   name: '__csrf',
@@ -58,7 +57,7 @@ async function extractToken(
   if (headerToken) return headerToken
 
   // try to get from form data
-  const contentType = req.headers.get('content-type') || ''
+  const contentType = (req.headers.get('content-type') || '').toLowerCase()
 
   if (contentType.includes('application/x-www-form-urlencoded')) {
     try {
@@ -101,7 +100,10 @@ function defaultErrorResponse(_req: NextRequest, reason: string): Response {
  * 2. Client sends the same token in header/body
  * 3. Server compares both values
  */
-export function withCSRF(handler: RouteHandler, config: CSRFConfig = {}): RouteHandler {
+export function withCSRF<T = unknown>(
+  handler: RouteHandler<T>,
+  config: CSRFConfig = {}
+): WrappedHandler<T> {
   const secret = getSecret(config)
   const cookieOpts = { ...DEFAULT_COOKIE, ...config.cookie }
   const headerName = config.headerName || DEFAULT_CONFIG.headerName
@@ -109,18 +111,18 @@ export function withCSRF(handler: RouteHandler, config: CSRFConfig = {}): RouteH
   const protectedMethods = config.protectedMethods || DEFAULT_CONFIG.protectedMethods
   const onError = config.onError || defaultErrorResponse
 
-  return async (req: NextRequest): Promise<Response> => {
+  return async (req, ctx) => {
     const method = req.method.toUpperCase()
 
     // skip unprotected methods
     if (!protectedMethods.includes(method)) {
-      return handler(req)
+      return handler(req, ctx as T)
     }
 
     // custom skip logic
     if (config.skip) {
       const shouldSkip = await config.skip(req)
-      if (shouldSkip) return handler(req)
+      if (shouldSkip) return handler(req, ctx as T)
     }
 
     const cookieName = cookieOpts.name || '__csrf'
@@ -148,7 +150,7 @@ export function withCSRF(handler: RouteHandler, config: CSRFConfig = {}): RouteH
       return onError(req, 'token_mismatch')
     }
 
-    return handler(req)
+    return handler(req, ctx as T)
   }
 }
 

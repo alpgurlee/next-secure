@@ -35,41 +35,56 @@ export function validate<T>(
 }
 
 /**
- * Extract and validate request body
+ * Form fields as data. A repeated field becomes an array, so that no value goes unchecked
  */
-export async function validateBody<T>(
-  request: NextRequest,
-  schema: Schema<T> | CustomSchema
-): Promise<ValidationResult<T>> {
-  let body: unknown
+function collectFields(entries: Iterable<[string, unknown]>): Record<string, unknown> {
+  const fields = new Map<string, unknown>()
 
+  for (const [key, value] of entries) {
+    // Skip File objects for validation, only include strings
+    if (typeof value !== 'string') continue
+
+    const existing = fields.get(key)
+    if (existing === undefined) fields.set(key, value)
+    else if (Array.isArray(existing)) existing.push(value)
+    else fields.set(key, [existing, value])
+  }
+
+  return Object.fromEntries(fields)
+}
+
+/**
+ * Read the request body as data. Works on a copy, so the handler can still read the request.
+ * isText is set when the body is neither JSON nor a form.
+ */
+export async function parseBody(
+  request: NextRequest
+): Promise<
+  { success: true; body: unknown; isText?: boolean } | { success: false; errors: ValidationError[] }
+> {
   try {
-    const contentType = request.headers.get('content-type') || ''
+    const contentType = (request.headers.get('content-type') || '').toLowerCase()
+    const copy = request.clone()
 
-    if (contentType.includes('application/json')) {
-      body = await request.json()
-    } else if (contentType.includes('application/x-www-form-urlencoded')) {
-      const text = await request.text()
-      body = Object.fromEntries(new URLSearchParams(text))
-    } else if (contentType.includes('multipart/form-data')) {
-      const formData = await request.formData()
-      const obj: Record<string, unknown> = {}
-      formData.forEach((value, key) => {
-        // Skip File objects for validation, only include strings
-        if (typeof value === 'string') {
-          obj[key] = value
-        }
-      })
-      body = obj
-    } else {
-      // Try JSON as fallback
-      try {
-        body = await request.json()
-      } catch {
-        body = {}
-      }
+    if (contentType.includes('multipart/form-data')) {
+      const entries: [string, unknown][] = []
+      const formData = await copy.formData()
+      formData.forEach((value, key) => entries.push([key, value]))
+      return { success: true, body: collectFields(entries) }
     }
-  } catch (error) {
+
+    const text = await copy.text()
+    if (contentType.includes('application/x-www-form-urlencoded')) {
+      return { success: true, body: collectFields(new URLSearchParams(text).entries()) }
+    }
+
+    try {
+      return { success: true, body: JSON.parse(text) as unknown }
+    } catch (error) {
+      if (contentType.includes('application/json')) throw error
+      return { success: true, body: text, isText: true }
+    }
+  } catch {
     return {
       success: false,
       errors: [{
@@ -79,8 +94,17 @@ export async function validateBody<T>(
       }],
     }
   }
+}
 
-  return validate<T>(body, schema)
+/**
+ * Extract and validate request body
+ */
+export async function validateBody<T>(
+  request: NextRequest,
+  schema: Schema<T> | CustomSchema
+): Promise<ValidationResult<T>> {
+  const parsed = await parseBody(request)
+  return parsed.success ? validate<T>(parsed.isText ? {} : parsed.body, schema) : parsed
 }
 
 /**

@@ -16,6 +16,7 @@ const MAGIC_NUMBERS: MagicNumber[] = [
   { type: 'image/tiff', extension: '.tiff', signature: [0x4D, 0x4D, 0x00, 0x2A] },  // Big endian
   { type: 'image/x-icon', extension: '.ico', signature: [0x00, 0x00, 0x01, 0x00] },
   { type: 'image/svg+xml', extension: '.svg', signature: [0x3C, 0x3F, 0x78, 0x6D, 0x6C] },  // <?xml
+  { type: 'image/svg+xml', extension: '.svg', signature: [0x3C, 0x73, 0x76, 0x67] },  // <svg
 
   // Documents
   { type: 'application/pdf', extension: '.pdf', signature: [0x25, 0x50, 0x44, 0x46] },  // %PDF
@@ -35,6 +36,9 @@ const MAGIC_NUMBERS: MagicNumber[] = [
 
   // Audio
   { type: 'audio/mpeg', extension: '.mp3', signature: [0xFF, 0xFB] },  // MP3 frame sync
+  { type: 'audio/mpeg', extension: '.mp3', signature: [0xFF, 0xFA] },
+  { type: 'audio/mpeg', extension: '.mp3', signature: [0xFF, 0xF3] },
+  { type: 'audio/mpeg', extension: '.mp3', signature: [0xFF, 0xF2] },
   { type: 'audio/mpeg', extension: '.mp3', signature: [0x49, 0x44, 0x33] },  // ID3
   { type: 'audio/wav', extension: '.wav', signature: [0x52, 0x49, 0x46, 0x46] },  // RIFF
   { type: 'audio/ogg', extension: '.ogg', signature: [0x4F, 0x67, 0x67, 0x53] },
@@ -53,6 +57,14 @@ const MAGIC_NUMBERS: MagicNumber[] = [
   { type: 'font/woff', extension: '.woff', signature: [0x77, 0x4F, 0x46, 0x46] },
   { type: 'font/woff2', extension: '.woff2', signature: [0x77, 0x4F, 0x46, 0x32] },
 ]
+
+/**
+ * Types whose content always starts with a known signature. SVG is text and may start with
+ * a comment, and Windows sends CSV files as application/vnd.ms-excel.
+ */
+const VERIFIABLE_TYPES = new Set(MAGIC_NUMBERS.map(m => m.type))
+VERIFIABLE_TYPES.delete('image/svg+xml')
+VERIFIABLE_TYPES.delete('application/vnd.ms-excel')
 
 /**
  * Default file size limits
@@ -200,16 +212,18 @@ export async function validateFile(
   // Validate magic numbers
   if (validateMagicNumbers && errors.length === 0) {
     try {
-      const buffer = await file.arrayBuffer()
-      const bytes = new Uint8Array(buffer.slice(0, 32))  // Read first 32 bytes
-      const detected = detectFileType(bytes)
+      const bytes = new Uint8Array(await file.slice(0, 32).arrayBuffer())
+      // Some types share a signature, for example docx and zip
+      const matches = MAGIC_NUMBERS.some(m => m.type === file.type && checkMagicNumber(bytes, m))
+      const detected = matches ? null : detectFileType(bytes)
 
       if (detected) {
         // Check if detected type matches claimed type
         if (file.type && detected.type !== file.type) {
           // Allow some flexibility for similar types
           const isSimilar =
-            (detected.type.startsWith('image/') && file.type.startsWith('image/')) ||
+            (detected.type.startsWith('image/') && file.type.startsWith('image/') &&
+              detected.type !== 'image/svg+xml' && file.type !== 'image/svg+xml') ||
             (detected.type.startsWith('audio/') && file.type.startsWith('audio/')) ||
             (detected.type.startsWith('video/') && file.type.startsWith('video/'))
 
@@ -222,6 +236,13 @@ export async function validateFile(
             })
           }
         }
+      } else if (!matches && VERIFIABLE_TYPES.has(file.type)) {
+        errors.push({
+          filename: file.name,
+          code: 'invalid_content',
+          message: `File content doesn't match declared type (claimed: ${file.type})`,
+          details: { claimed: file.type },
+        })
       }
     } catch {
       // Ignore read errors
@@ -295,14 +316,15 @@ export async function validateFilesFromRequest(
   request: NextRequest,
   config: FileValidationConfig = {}
 ): Promise<{ valid: boolean; files: Map<string, FileInfo[]>; errors: FileValidationError[] }> {
-  const contentType = request.headers.get('content-type') || ''
+  const contentType = (request.headers.get('content-type') || '').toLowerCase()
 
   if (!contentType.includes('multipart/form-data')) {
     return { valid: true, files: new Map(), errors: [] }
   }
 
   try {
-    const formData = await request.formData()
+    // Read a copy, the handler still needs the files
+    const formData = await request.clone().formData()
     const fileMap = extractFilesFromFormData(formData)
 
     const allInfos = new Map<string, FileInfo[]>()

@@ -116,23 +116,15 @@ export class UpstashStore implements RateLimitStore {
     key: string,
     windowMs: number
   ): Promise<{ count: number; reset: number }> {
-    const now = Date.now()
-    const windowStart = Math.floor(now / windowMs) * windowMs
-    const windowEnd = windowStart + windowMs
-    const reset = msToSeconds(windowEnd)
+    const fullKey = `${this.prefix}:${key}`
 
-    const windowKey = `${this.prefix}:${key}:${windowStart}`
-    const ttl = Math.ceil((windowEnd - now) / 1000) + 10
-
-    // Use pipeline for atomic increment + expire
-    const results = await this.pipeline<number | null>([
-      ['INCR', windowKey],
-      ['EXPIRE', windowKey, String(ttl)],
+    // The key already contains the window (see MemoryStore.increment)
+    const [count] = await this.pipeline<number>([
+      ['INCR', fullKey],
+      ['PEXPIRE', fullKey, String(windowMs)],
     ])
 
-    const count = results[0] ?? 1
-
-    return { count, reset }
+    return { count, reset: msToSeconds(Date.now() + windowMs) }
   }
 
   /**

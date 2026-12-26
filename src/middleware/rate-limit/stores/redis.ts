@@ -44,33 +44,14 @@ interface RedisClient {
 
 /**
  * Lua script for atomic increment with expiry
- * This ensures that increment and expiry are set atomically
+ * The key already contains the window (see MemoryStore.increment)
  */
 const INCREMENT_SCRIPT = `
-local key = KEYS[1]
-local window = tonumber(ARGV[1])
-local now = tonumber(ARGV[2])
-
--- Calculate window start and end
-local windowMs = window
-local windowStart = math.floor(now / windowMs) * windowMs
-local windowEnd = windowStart + windowMs
-local reset = math.floor(windowEnd / 1000)
-
--- Create window-specific key
-local windowKey = key .. ":" .. windowStart
-
--- Increment the counter
-local count = redis.call("INCR", windowKey)
-
--- Set expiry on first request in window
+local count = redis.call("INCR", KEYS[1])
 if count == 1 then
-  -- Expire slightly after window ends to handle edge cases
-  local ttl = math.ceil((windowEnd - now) / 1000) + 10
-  redis.call("EXPIRE", windowKey, ttl)
+  redis.call("PEXPIRE", KEYS[1], ARGV[1])
 end
-
-return {count, reset}
+return count
 `
 
 /**
@@ -101,83 +82,32 @@ export class RedisStore implements RateLimitStore {
     windowMs: number
   ): Promise<{ count: number; reset: number }> {
     const fullKey = `${this.prefix}:${key}`
-    const now = Date.now()
+    const reset = msToSeconds(Date.now() + windowMs)
 
     try {
-      // Use Lua script for atomic operation
-      const result = await this.client.eval(
-        INCREMENT_SCRIPT,
-        1, // number of keys
-        fullKey,
-        String(windowMs),
-        String(now)
-      ) as [number, number]
-
-      return {
-        count: result[0],
-        reset: result[1],
+      const count = (await this.client.eval(INCREMENT_SCRIPT, 1, fullKey, String(windowMs))) as number
+      return { count, reset }
+    } catch {
+      // Lua not available, or a client with another eval signature (node-redis)
+      const count = await this.client.incr(fullKey)
+      if (count === 1) {
+        await this.client.expire(fullKey, Math.ceil(windowMs / 1000))
       }
-    } catch (error) {
-      // Fallback to non-atomic operation if Lua not available
-      return this.incrementFallback(fullKey, windowMs, now)
+      return { count, reset }
     }
-  }
-
-  /**
-   * Fallback increment without Lua (less atomic but still works)
-   */
-  private async incrementFallback(
-    key: string,
-    windowMs: number,
-    now: number
-  ): Promise<{ count: number; reset: number }> {
-    const windowStart = Math.floor(now / windowMs) * windowMs
-    const windowEnd = windowStart + windowMs
-    const reset = msToSeconds(windowEnd)
-    const windowKey = `${key}:${windowStart}`
-
-    // Increment counter
-    const count = await this.client.incr(windowKey)
-
-    // Set expiry on first request
-    if (count === 1) {
-      const ttl = Math.ceil((windowEnd - now) / 1000) + 10
-      await this.client.expire(windowKey, ttl)
-    }
-
-    return { count, reset }
   }
 
   /**
    * Get the current count for a key
    */
   async get(key: string): Promise<{ count: number; reset: number } | null> {
-    const fullKey = `${this.prefix}:${key}`
-    const now = Date.now()
+    const value = await this.client.get(`${this.prefix}:${key}`)
+    const count = parseInt(value ?? '', 10)
+    if (isNaN(count)) return null
 
-    // We need to find the current window key
-    // Since we don't know the window size here, we'll need a different approach
-
-    // Try to get the key directly (assumes key includes window timestamp)
-    const value = await this.client.get(fullKey)
-
-    if (value === null) {
-      return null
-    }
-
-    try {
-      const data = JSON.parse(value) as { count: number; reset: number }
-      return data
-    } catch {
-      // If it's just a number (from INCR), return with estimated reset
-      const count = parseInt(value, 10)
-      if (!isNaN(count)) {
-        return {
-          count,
-          reset: Math.floor(now / 1000) + 60, // Estimate 1 minute
-        }
-      }
-      return null
+    return {
+      count,
+      reset: msToSeconds(Date.now()) + 60, // Estimate 1 minute
     }
   }
 

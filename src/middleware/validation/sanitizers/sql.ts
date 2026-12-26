@@ -1,4 +1,5 @@
 import type { SQLDetection } from '../types'
+import { getFieldName } from '../utils'
 
 /**
  * SQL injection patterns with severity levels
@@ -372,7 +373,7 @@ export function detectSQLInjectionInObject(
     if (typeof value === 'string') {
       // If fields specified, only check those
       if (fields && fields.length > 0) {
-        const fieldName = path.split('.').pop() || path
+        const fieldName = getFieldName(path)
         if (!fields.includes(fieldName)) return
       }
 

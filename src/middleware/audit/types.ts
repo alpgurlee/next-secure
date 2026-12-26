@@ -244,4 +244,6 @@ export interface ExternalStoreOptions {
   flushInterval?: number
   retryAttempts?: number
   timeout?: number
+  /** Build the request body (default: { logs, timestamp, count }) */
+  formatBody?: (logs: Record<string, unknown>[]) => unknown
 }

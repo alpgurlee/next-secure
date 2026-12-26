@@ -415,13 +415,15 @@ export function createVersionRouter<T = unknown>(
     // Use default if not specified
     const targetVersion = version || defaultVersion
 
-    // Get handler
-    const handler = handlers[targetVersion]
-    if (!handler) {
+    if (options.sunset?.includes(targetVersion)) {
+      return defaultSunsetResponse(targetVersion, options.sunsetDates?.[targetVersion])
+    }
+
+    if (!Object.hasOwn(handlers, targetVersion)) {
       return defaultUnsupportedResponse(targetVersion, versions)
     }
 
-    return handler(req, ctx)
+    return handlers[targetVersion](req, ctx)
   }
 }
 

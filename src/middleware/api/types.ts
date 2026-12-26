@@ -33,7 +33,7 @@ export interface SignatureComponents {
   headers?: string[]
   /** Include timestamp */
   timestamp?: boolean
-  /** Include nonce */
+  /** Include nonce (default: whenever the request has one) */
   nonce?: boolean
 }
 
@@ -93,6 +93,11 @@ export interface NonceStore {
   exists(nonce: string): Promise<boolean>
   /** Store a nonce with TTL */
   set(nonce: string, ttl: number): Promise<void>
+  /**
+   * Store a nonce only if it is new, in one atomic step (Redis: SET NX PX).
+   * Returns false when it was already used. Without it, simultaneous requests can share a nonce.
+   */
+  add?(nonce: string, ttl: number): Promise<boolean>
   /** Remove expired nonces (optional cleanup) */
   cleanup?(): Promise<void>
   /** Get store statistics */
@@ -332,6 +337,11 @@ export interface IdempotencyOptions {
   waitForLock?: boolean
   /** Max wait time for lock in ms (default: 10000) */
   maxWaitTime?: number
+  /**
+   * Who the key belongs to, so that callers never get each other's responses.
+   * Default: `ctx.user.id` when an auth middleware runs first
+   */
+  scope?: (req: Request) => string | Promise<string>
   /** Custom key validator */
   validateKey?: (key: string) => boolean | Promise<boolean>
   /** Custom error response */
@@ -352,6 +362,8 @@ export interface IdempotencyResult {
   fromCache: boolean
   /** Cached response (if from cache) */
   cachedResponse?: CachedResponse
+  /** Key used in the store */
+  cacheKey?: string
   /** Whether request is currently being processed */
   isProcessing: boolean
   /** Reason for any errors */
@@ -369,17 +381,19 @@ export type APIProtectionPreset = 'basic' | 'standard' | 'strict' | 'financial'
 
 /**
  * Combined API protection options
+ *
+ * A check that is left out or set to false does not run.
  */
 export interface APIProtectionOptions {
-  /** Request signing options (false to disable) */
+  /** Request signing options */
   signing?: SigningOptions | false
-  /** Replay prevention options (false to disable) */
+  /** Replay prevention options */
   replay?: ReplayPreventionOptions | false
-  /** Timestamp validation options (false to disable) */
+  /** Timestamp validation options */
   timestamp?: TimestampOptions | false
-  /** API versioning options (false to disable) */
+  /** API versioning options */
   versioning?: VersioningOptions | false
-  /** Idempotency options (false to disable) */
+  /** Idempotency options */
   idempotency?: IdempotencyOptions | false
   /** Custom error handler */
   onError?: (error: APISecurityError) => Response | Promise<Response>

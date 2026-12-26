@@ -31,9 +31,9 @@
  * ```
  */
 
-import type { NextRequest, RateLimitInfo, SecureContext } from '../../core/types'
+import type { Duration, NextRequest, RateLimitInfo, SecureContext } from '../../core/types'
 import { RateLimitError } from '../../core/errors'
-import { parseDuration } from '../../utils/time'
+import { parseDuration, getWindowStart } from '../../utils/time'
 import { getClientIp } from '../../utils/ip'
 import type { RateLimitConfig, RateLimitStore, RateLimitAlgorithmImpl } from './types'
 import { MemoryStore } from './stores/memory'
@@ -85,6 +85,11 @@ function getAlgorithm(name: RateLimitConfig['algorithm']): RateLimitAlgorithmImp
 }
 
 /**
+ * Buckets of checkRateLimit, which has no limiter to keep them between calls
+ */
+const sharedTokenBucket = new TokenBucketAlgorithm()
+
+/**
  * Create rate limit headers
  */
 function createRateLimitHeaders(info: RateLimitInfo): Headers {
@@ -99,6 +104,19 @@ function createRateLimitHeaders(info: RateLimitInfo): Headers {
   }
 
   return headers
+}
+
+/**
+ * Copy of a response with the rate limit headers. A redirect has headers that cannot be changed
+ */
+function addRateLimitHeaders(response: Response, info: RateLimitInfo): Response {
+  const headers = new Headers(response.headers)
+  mergeHeaders(headers, createRateLimitHeaders(info))
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
 }
 
 /**
@@ -175,7 +193,21 @@ export function withRateLimit<TUser = unknown>(
     context: SecureContext<TUser> & { rateLimit?: RateLimitInfo }
   ) => Promise<Response> | Response,
   config: RateLimitConfig
-): (request: NextRequest, context?: SecureContext<TUser>) => Promise<Response> {
+): (request: NextRequest, context?: unknown) => Promise<Response>
+export function withRateLimit<TUser, TContext>(
+  handler: (
+    request: NextRequest,
+    context: TContext & SecureContext<TUser> & { rateLimit?: RateLimitInfo }
+  ) => Promise<Response> | Response,
+  config: RateLimitConfig
+): (request: NextRequest, context: TContext) => Promise<Response>
+export function withRateLimit<TUser, TContext>(
+  handler: (
+    request: NextRequest,
+    context: TContext & SecureContext<TUser> & { rateLimit?: RateLimitInfo }
+  ) => Promise<Response> | Response,
+  config: RateLimitConfig
+): (request: NextRequest, context: TContext) => Promise<Response> {
   // Merge config with defaults
   const finalConfig: Required<RateLimitConfig> = {
     ...DEFAULT_CONFIG,
@@ -203,118 +235,55 @@ export function withRateLimit<TUser = unknown>(
     algorithm: finalConfig.algorithm,
   })
 
-  return async (
-    request: NextRequest,
-    context?: SecureContext<TUser>
-  ): Promise<Response> => {
-    // Create context if not provided
-    const ctx: SecureContext<TUser> & { rateLimit?: RateLimitInfo } = context ?? {
+  return async (request: NextRequest, context?: TContext): Promise<Response> => {
+    const ctx = {
       user: null,
       requestId: crypto.randomUUID(),
       ip: getClientIp(request),
       userAgent: request.headers.get('user-agent') ?? '',
       startTime: Date.now(),
       metadata: {},
-    }
+      ...context,
+    } as unknown as TContext & SecureContext<TUser> & { rateLimit?: RateLimitInfo }
 
+    let info: RateLimitInfo | undefined
     try {
-      // Check if we should skip rate limiting
-      if (finalConfig.skip) {
-        const shouldSkip = await finalConfig.skip(request)
-        if (shouldSkip) {
-          debug('Skipping rate limit check')
-          return handler(request, ctx)
-        }
+      const shouldSkip = finalConfig.skip ? await finalConfig.skip(request) : false
+      if (!shouldSkip) {
+        const key = await getIdentifier(request, finalConfig.identifier, finalConfig.prefix, ctx)
+        debug('Rate limit key', key)
+        info = await algorithm.check(finalConfig.store, key, finalConfig.limit, windowMs)
+        debug('Rate limit info', info)
       }
-
-      // Get identifier
-      const key = await getIdentifier(
-        request,
-        finalConfig.identifier,
-        finalConfig.prefix,
-        ctx
-      )
-      debug('Rate limit key', key)
-
-      // Check rate limit
-      const info = await algorithm.check(
-        finalConfig.store,
-        key,
-        finalConfig.limit,
-        windowMs
-      )
-      debug('Rate limit info', info)
-
-      // Add rate limit info to context
-      ctx.rateLimit = info
-
-      // Check if limited
-      if (info.limited) {
-        debug('Request rate limited')
-
-        // Custom handler
-        if (finalConfig.onLimit) {
-          const response = await finalConfig.onLimit(request, info)
-
-          // Add headers to custom response
-          if (finalConfig.headers) {
-            const rateLimitHeaders = createRateLimitHeaders(info)
-            mergeHeaders(response.headers, rateLimitHeaders)
-          }
-
-          return response
-        }
-
-        // Default rate limit response
-        const error = new RateLimitError({
-          retryAfter: info.retryAfter ?? 60,
-          resetAt: info.reset * 1000,
-          message: finalConfig.message,
-        })
-
-        const response = error.toResponse()
-
-        if (finalConfig.headers) {
-          const rateLimitHeaders = createRateLimitHeaders(info)
-          mergeHeaders(response.headers, rateLimitHeaders)
-        }
-
-        return response
-      }
-
-      // Call the handler
-      const response = await handler(request, ctx)
-
-      // Add rate limit headers to successful response
-      if (finalConfig.headers) {
-        // Clone response to modify headers
-        const newResponse = new Response(response.body, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: new Headers(response.headers),
-        })
-
-        const rateLimitHeaders = createRateLimitHeaders(info)
-        mergeHeaders(newResponse.headers, rateLimitHeaders)
-
-        return newResponse
-      }
-
-      return response
     } catch (error) {
-      debug('Error in rate limit middleware', error)
-
-      // Re-throw RateLimitError
-      if (error instanceof RateLimitError) {
-        throw error
-      }
-
-      // For other errors, let the request through (fail open)
-      // This prevents rate limiting from blocking all requests on errors
+      // Fail open: a broken store must not block every request
       // eslint-disable-next-line no-console
       console.error('[next-secure:rate-limit] Error:', error)
+    }
+
+    // Skipped, or the limit could not be checked
+    if (!info) {
       return handler(request, ctx)
     }
+
+    ctx.rateLimit = info
+
+    if (info.limited) {
+      debug('Request rate limited')
+
+      const response = finalConfig.onLimit
+        ? await finalConfig.onLimit(request, info)
+        : new RateLimitError({
+            retryAfter: info.retryAfter ?? 60,
+            resetAt: info.reset * 1000,
+            message: finalConfig.message,
+          }).toResponse()
+
+      return finalConfig.headers ? addRateLimitHeaders(response, info) : response
+    }
+
+    const response = await handler(request, ctx)
+    return finalConfig.headers ? addRateLimitHeaders(response, info) : response
   }
 }
 
@@ -338,7 +307,7 @@ export function createRateLimiter(config: RateLimitConfig) {
       request: NextRequest,
       context: SecureContext<TUser> & { rateLimit?: RateLimitInfo }
     ) => Promise<Response> | Response
-  ) => withRateLimit(handler, config)
+  ) => withRateLimit<TUser>(handler, config)
 }
 
 /**
@@ -378,7 +347,8 @@ export async function checkRateLimit(
   } as Required<RateLimitConfig>
 
   const windowMs = parseDuration(finalConfig.window)
-  const algorithm = getAlgorithm(finalConfig.algorithm)
+  const isTokenBucket = finalConfig.algorithm === 'token-bucket'
+  const algorithm = isTokenBucket ? sharedTokenBucket : getAlgorithm(finalConfig.algorithm)
 
   // Check if should skip
   if (finalConfig.skip) {
@@ -394,7 +364,8 @@ export async function checkRateLimit(
     }
   }
 
-  const key = await getIdentifier(request, finalConfig.identifier, finalConfig.prefix)
+  const client = await getIdentifier(request, finalConfig.identifier, finalConfig.prefix)
+  const key = isTokenBucket ? `${client}:${finalConfig.limit}:${windowMs}` : client
   const info = await algorithm.check(finalConfig.store, key, finalConfig.limit, windowMs)
   const headers = finalConfig.headers ? createRateLimitHeaders(info) : new Headers()
 
@@ -413,7 +384,7 @@ export async function checkRateLimit(
     }
 
     if (finalConfig.headers) {
-      mergeHeaders(response.headers, headers)
+      response = addRateLimitHeaders(response, info)
     }
 
     return { success: false, info, response, headers }
@@ -425,52 +396,52 @@ export async function checkRateLimit(
 /**
  * Reset rate limit for a specific key
  *
+ * Redis and Upstash stores need the `window` of the limiter to find its counters.
+ *
  * @example
  * ```typescript
- * // Reset rate limit for an IP
  * await resetRateLimit('ip', '192.168.1.1')
- *
- * // Reset for a user
- * await resetRateLimit('user', 'user-123')
+ * await resetRateLimit('user', 'user-123', { store: redisStore, window: '15m' })
  * ```
  */
 export async function resetRateLimit(
   type: 'ip' | 'user' | 'custom',
   identifier: string,
-  options?: {
-    store?: RateLimitStore
-    prefix?: string
-  }
+  options: { store?: RateLimitStore; prefix?: string; window?: Duration | string } = {}
 ): Promise<void> {
-  const store = options?.store ?? getDefaultStore()
-  const prefix = options?.prefix ?? 'rl'
-  const key = `${prefix}:${type}:${identifier}`
+  const store = options.store ?? getDefaultStore()
+  const key = `${options.prefix ?? 'rl'}:${type}:${identifier}`
 
   await store.reset(key)
+  if (options.window) {
+    const windowMs = parseDuration(options.window)
+    const start = getWindowStart(windowMs)
+    await store.reset(`${key}:${start}`)
+    await store.reset(`${key}:${start - windowMs}`)
+  }
 }
 
 /**
- * Get current rate limit status for a key (without incrementing)
+ * Get the request count of the current window (without incrementing)
+ *
+ * Pass the same `window` as the limiter. Token bucket limiters keep their own state.
  */
 export async function getRateLimitStatus(
   type: 'ip' | 'user' | 'custom',
   identifier: string,
-  options?: {
-    store?: RateLimitStore
-    prefix?: string
-  }
+  options: { store?: RateLimitStore; prefix?: string; window?: Duration | string } = {}
 ): Promise<{ count: number; reset: number } | null> {
-  const store = options?.store ?? getDefaultStore()
-  const prefix = options?.prefix ?? 'rl'
-  const key = `${prefix}:${type}:${identifier}`
+  const store = options.store ?? getDefaultStore()
+  const key = `${options.prefix ?? 'rl'}:${type}:${identifier}`
 
-  return store.get(key)
+  return store.get(options.window ? `${key}:${getWindowStart(parseDuration(options.window))}` : key)
 }
 
 /**
  * Clear all rate limits (useful for testing)
  */
 export function clearAllRateLimits(): void {
+  sharedTokenBucket.clear()
   if (defaultStore && 'clear' in defaultStore) {
     (defaultStore as MemoryStore).clear()
   }

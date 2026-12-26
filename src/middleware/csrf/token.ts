@@ -1,5 +1,3 @@
-import { webcrypto } from 'node:crypto'
-
 const encoder = new TextEncoder()
 
 /**
@@ -7,7 +5,7 @@ const encoder = new TextEncoder()
  */
 export function randomBytes(length: number): string {
   const bytes = new Uint8Array(length)
-  webcrypto.getRandomValues(bytes)
+  crypto.getRandomValues(bytes)
   return Array.from(bytes)
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('')
@@ -17,7 +15,7 @@ export function randomBytes(length: number): string {
  * Create HMAC signature
  */
 async function createSignature(data: string, secret: string): Promise<string> {
-  const key = await webcrypto.subtle.importKey(
+  const key = await crypto.subtle.importKey(
     'raw',
     encoder.encode(secret),
     { name: 'HMAC', hash: 'SHA-256' },
@@ -25,7 +23,7 @@ async function createSignature(data: string, secret: string): Promise<string> {
     ['sign']
   )
 
-  const sig = await webcrypto.subtle.sign('HMAC', key, encoder.encode(data))
+  const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(data))
   return Array.from(new Uint8Array(sig))
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('')

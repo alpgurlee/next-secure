@@ -5,21 +5,12 @@
  *
  * @example
  * ```typescript
- * import { withRateLimit, withAuth, secure } from 'next-secure'
+ * import { withRateLimit } from 'nextjs-secure'
  *
- * // Simple rate limiting
  * export const GET = withRateLimit(
  *   async (req) => Response.json({ ok: true }),
  *   { limit: 100, window: '15m' }
  * )
- *
- * // Builder pattern
- * export const POST = secure()
- *   .rateLimit({ limit: 10, window: '1m' })
- *   .auth({ roles: ['admin'] })
- *   .handle(async (req, ctx) => {
- *     return Response.json({ user: ctx.user })
- *   })
  * ```
  *
  * @packageDocumentation
@@ -465,4 +456,4 @@ export {
 /**
  * Package version
  */
-export const VERSION = '0.8.1'
+export const VERSION = '0.8.2'

@@ -119,8 +119,10 @@ export function redactValue(
   field: string,
   config: PIIConfig
 ): unknown {
-  if (typeof value !== 'string') return value
-  if (!value) return value
+  if (typeof value !== 'string' && typeof value !== 'number') return value
+
+  const text = String(value)
+  if (!text) return value
 
   // Check if field should be redacted
   const shouldRedact = config.fields.some(f => {
@@ -135,13 +137,13 @@ export function redactValue(
 
   // Apply custom redactor if provided
   if (config.customRedactor) {
-    return config.customRedactor(value, field)
+    return config.customRedactor(text, field)
   }
 
   // Apply redaction based on mode
   switch (config.mode) {
     case 'mask':
-      return mask(value, {
+      return mask(text, {
         char: config.maskChar || '*',
         preserveLength: config.preserveLength,
         showFirst: 2,
@@ -149,7 +151,7 @@ export function redactValue(
       })
 
     case 'hash':
-      return `[HASH:${hash(value)}]`
+      return `[HASH:${hash(text)}]`
 
     case 'remove':
       return '[REDACTED]'
@@ -163,13 +165,15 @@ export function redactValue(
  * Redact PII from an object recursively
  */
 export function redactObject<T>(obj: T, config: PIIConfig, path = ''): T {
-  if (typeof obj === 'string') {
+  if (typeof obj === 'string' || typeof obj === 'number') {
     return redactValue(obj, path, config) as T
   }
 
   if (Array.isArray(obj)) {
     return obj.map((item, i) => redactObject(item, config, `${path}[${i}]`)) as T
   }
+
+  if (obj instanceof Date) return obj
 
   if (typeof obj === 'object' && obj !== null) {
     const result: Record<string, unknown> = {}
@@ -240,6 +244,24 @@ export function redactQuery(
   }
 
   return result
+}
+
+/**
+ * Redact the query string of a URL, with the rules of redactQuery and the PII fields
+ */
+export function redactUrl(url: string, config: PIIConfig): string {
+  const parsed = new URL(url)
+  let changed = false
+
+  const params = Array.from(parsed.searchParams.entries()).map(([key, value]) => {
+    const redacted = redactObject(redactQuery({ [key]: value }), config)[key]
+    changed ||= redacted !== value
+    return [key, redacted]
+  })
+  if (!changed) return url
+
+  parsed.search = new URLSearchParams(params).toString()
+  return parsed.toString()
 }
 
 /**

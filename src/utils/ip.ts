@@ -6,14 +6,17 @@ import type { NextRequest } from '../core/types'
 
 /**
  * Headers to check for client IP (in order of priority)
+ *
+ * Vercel and most proxies overwrite the first two. A client can send the vendor headers
+ * itself when the site is not behind that vendor, so they are only a last resort.
  */
 const IP_HEADERS = [
+  // Vercel, nginx
+  'x-real-ip',
+  // Standard forwarded header
+  'x-forwarded-for',
   // Cloudflare
   'cf-connecting-ip',
-  // Vercel
-  'x-real-ip',
-  // Standard forwarded header (RFC 7239)
-  'x-forwarded-for',
   // AWS ELB
   'x-client-ip',
   // Azure
@@ -97,7 +100,7 @@ export function getClientIp(request: NextRequest, options: GetIpOptions = {}): s
   const { trustProxy = true, customHeaders = [], fallback = '127.0.0.1' } = options
 
   // First, check if Next.js has already extracted the IP
-  if (request.ip) {
+  if ('ip' in request && typeof request.ip === 'string' && request.ip) {
     return normalizeIp(request.ip)
   }
 
@@ -112,6 +115,15 @@ export function getClientIp(request: NextRequest, options: GetIpOptions = {}): s
       const ip = parseIpFromHeader(value)
       if (ip) return ip
     }
+  }
+
+  // Cloudflare also appends the address to x-forwarded-for. Without that match,
+  // cf-connecting-ip may come from the client itself
+  const cloudflareIp = request.headers.get('cf-connecting-ip')?.trim()
+  const lastForwarded = request.headers.get('x-forwarded-for')?.split(',').pop()?.trim()
+  if (cloudflareIp && cloudflareIp === lastForwarded) {
+    const ip = parseIpFromHeader(cloudflareIp)
+    if (ip) return ip
   }
 
   // Check standard headers
@@ -160,13 +172,9 @@ export function normalizeIp(ip: string): string {
   }
 
   // Remove port: 192.168.1.1:8080 -> 192.168.1.1
-  // For IPv4 with port
-  if (normalized.includes(':') && !normalized.includes('::')) {
-    const lastColon = normalized.lastIndexOf(':')
-    const potentialPort = normalized.slice(lastColon + 1)
-    if (/^\d+$/.test(potentialPort)) {
-      normalized = normalized.slice(0, lastColon)
-    }
+  // An IPv6 address has more than one colon
+  if (/^[^:]+:\d+$/.test(normalized)) {
+    normalized = normalized.slice(0, normalized.indexOf(':'))
   }
 
   // Handle IPv4-mapped IPv6: ::ffff:192.168.1.1 -> 192.168.1.1
@@ -288,13 +296,14 @@ export function getGeoInfo(request: NextRequest): {
   longitude?: string
 } {
   // Vercel provides geo info on the request
-  if (request.geo) {
+  const { geo } = request as { geo?: ReturnType<typeof getGeoInfo> }
+  if (geo) {
     return {
-      country: request.geo.country,
-      city: request.geo.city,
-      region: request.geo.region,
-      latitude: request.geo.latitude,
-      longitude: request.geo.longitude,
+      country: geo.country,
+      city: geo.city,
+      region: geo.region,
+      latitude: geo.latitude,
+      longitude: geo.longitude,
     }
   }
 
