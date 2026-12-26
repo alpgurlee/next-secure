@@ -27,6 +27,10 @@ const DEFAULT_SAFE_PROTOCOLS = ['http:', 'https:', 'mailto:', 'tel:']
 
 /**
  * Dangerous patterns to detect
+ *
+ * These run on untrusted input, so each one must take linear time. A pattern with an
+ * opening and a later part stops at the next opening, (?!opening), instead of scanning
+ * the rest of the input once per opening.
  */
 const DANGEROUS_PATTERNS = [
   // Event handlers
@@ -36,7 +40,7 @@ const DANGEROUS_PATTERNS = [
   // VBScript protocol
   /vbscript\s*:/gi,
   // Data URI with scripts
-  /data\s*:[^,]*(?:text\/html|application\/javascript|text\/javascript)/gi,
+  /data\s*:(?:(?!data\s*:)[^,])*(?:text\/html|application\/javascript|text\/javascript)/gi,
   // Expression in CSS
   /expression\s*\(/gi,
   // Binding in CSS (Firefox)
@@ -48,20 +52,61 @@ const DANGEROUS_PATTERNS = [
   // Script tags
   /<\s*script/gi,
   // Style tags with expressions
-  /<\s*style[^>]*>[^<]*expression/gi,
+  /<\s*style(?:(?!<\s*style)[^>])*>[^<]*expression/gi,
   // SVG with scripts
-  /<\s*svg[^>]*onload/gi,
+  /<\s*svg(?:(?!<\s*svg)[^>])*onload/gi,
   // Object/embed/applet tags
   /<\s*(object|embed|applet)/gi,
   // Base tag (can redirect resources)
   /<\s*base/gi,
   // Meta refresh
-  /<\s*meta[^>]*http-equiv\s*=\s*["']?refresh/gi,
+  /<\s*meta(?:(?!<\s*meta)[^>])*http-equiv\s*=\s*["']?refresh/gi,
   // Form action hijacking
-  /<\s*form[^>]*action\s*=\s*["']?javascript/gi,
+  /<\s*form(?:(?!<\s*form)[^>])*action\s*=\s*["']?javascript/gi,
   // Link tag with import
-  /<\s*link[^>]*rel\s*=\s*["']?import/gi,
+  /<\s*link(?:(?!<\s*link)[^>])*rel\s*=\s*["']?import/gi,
 ]
+
+function hasDangerousPattern(str: string): boolean {
+  return DANGEROUS_PATTERNS.some(pattern => {
+    pattern.lastIndex = 0
+    return pattern.test(str)
+  })
+}
+
+/**
+ * Remove blocks with their content, same result as replace(/open[\s\S]*?close/g, '').
+ * Stops at the first block that is never closed instead of searching again from each opening.
+ */
+function removeBlocks(str: string, open: RegExp, close: RegExp): string {
+  const tags = str.slice(0, str.lastIndexOf('>') + 1)
+  let result = ''
+  let position = 0
+  let start: RegExpExecArray | null
+
+  while ((start = open.exec(tags)) !== null) {
+    close.lastIndex = open.lastIndex
+    if (!close.test(tags)) break
+
+    result += tags.slice(position, start.index)
+    position = open.lastIndex = close.lastIndex
+  }
+
+  return result + str.slice(position)
+}
+
+/**
+ * Replace complete tags. Text after the last ">" has none, and scanning it from each "<"
+ * would take quadratic time.
+ */
+function replaceTags(
+  str: string,
+  pattern: RegExp,
+  replacer: (match: string, ...groups: string[]) => string
+): string {
+  const end = str.lastIndexOf('>') + 1
+  return str.slice(0, end).replace(pattern, replacer) + str.slice(end)
+}
 
 /**
  * HTML entities map
@@ -111,11 +156,11 @@ export function unescapeHtml(str: string): string {
  */
 export function stripHtml(str: string): string {
   // Remove script and style content completely
-  let result = str.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
-  result = result.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+  let result = removeBlocks(str, /<script[^>]*>/gi, /<\/script>/gi)
+  result = removeBlocks(result, /<style[^>]*>/gi, /<\/style>/gi)
 
   // Remove all HTML tags
-  result = result.replace(/<[^>]*>/g, '')
+  result = replaceTags(result, /<[^>]*>/g, () => '')
 
   // Decode entities
   result = unescapeHtml(result)
@@ -174,14 +219,14 @@ export function sanitizeHtml(
   let result = str.replace(/\0/g, '')
 
   // Remove script and style content completely
-  result = result.replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
-  result = result.replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+  result = removeBlocks(result, /<script[^>]*>/gi, /<\/script>/gi)
+  result = removeBlocks(result, /<style[^>]*>/gi, /<\/style>/gi)
 
   // Remove comments
-  result = result.replace(/<!--[\s\S]*?-->/g, '')
+  result = removeBlocks(result, /<!--/g, /-->/g)
 
   // Process tags
-  result = result.replace(/<\/?([a-z][a-z0-9]*)\b([^>]*)>/gi, (match, tagName, attributes) => {
+  result = replaceTags(result, /<\/?([a-z][a-z0-9]*)\b([^>]*)>/gi, (match, tagName, attributes) => {
     const lowerTag = tagName.toLowerCase()
     const isClosing = match.startsWith('</')
 
@@ -199,7 +244,7 @@ export function sanitizeHtml(
     const safeAttrs: string[] = []
 
     // Parse attributes
-    const attrRegex = /([a-z][a-z0-9-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))/gi
+    const attrRegex = /(?<![a-z0-9-])[0-9-]*([a-z][a-z0-9-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))/gi
     let attrMatch
 
     while ((attrMatch = attrRegex.exec(attributes)) !== null) {
@@ -210,7 +255,7 @@ export function sanitizeHtml(
       if (!allowedAttrs.includes(attrName)) continue
 
       // Check for dangerous patterns in value
-      if (DANGEROUS_PATTERNS.some(pattern => pattern.test(attrValue))) continue
+      if (hasDangerousPattern(attrValue)) continue
 
       // Check URL attributes
       if (['href', 'src', 'action', 'formaction'].includes(attrName)) {
@@ -231,7 +276,8 @@ export function sanitizeHtml(
     result = result.replace(pattern, '')
   }
 
-  return result
+  // Removing a pattern can join the text around it into a new one
+  return hasDangerousPattern(result) ? escapeHtml(result) : result
 }
 
 /**
@@ -247,15 +293,7 @@ export function detectXSS(str: string): boolean {
     .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
     .replace(/&#(\d+);?/gi, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
 
-  // Reset lastIndex for global regexes before testing
-  for (const pattern of DANGEROUS_PATTERNS) {
-    pattern.lastIndex = 0
-    if (pattern.test(normalized)) {
-      return true
-    }
-  }
-
-  return false
+  return hasDangerousPattern(normalized)
 }
 
 /**

@@ -40,6 +40,12 @@ const DEFAULT_BLOCKED_EXTENSIONS = [
 ]
 
 /**
+ * Each pass removes one level of URL encoding. Without a limit, input encoded
+ * thousands of times is decoded thousands of times.
+ */
+const MAX_DECODE_PASSES = 10
+
+/**
  * Normalize path separators
  */
 function normalizePathSeparators(path: string): string {
@@ -48,22 +54,24 @@ function normalizePathSeparators(path: string): string {
 
 /**
  * URL decode a path (handles double encoding)
+ * Returns null when the path is still encoded after MAX_DECODE_PASSES
  */
-function decodePathComponent(path: string): string {
+function decodePathComponent(path: string): string | null {
   let result = path
-  let previous = ''
 
   // Keep decoding until no more changes (handles double encoding)
-  while (result !== previous) {
-    previous = result
+  for (let pass = 0; pass < MAX_DECODE_PASSES; pass++) {
+    let decoded: string
     try {
-      result = decodeURIComponent(result)
+      decoded = decodeURIComponent(result)
     } catch {
-      break
+      return result
     }
+    if (decoded === result) return result
+    result = decoded
   }
 
-  return result
+  return null
 }
 
 /**
@@ -73,7 +81,9 @@ export function hasPathTraversal(path: string): boolean {
   if (!path || typeof path !== 'string') return false
 
   // Normalize and decode
-  const normalized = normalizePathSeparators(decodePathComponent(path))
+  const decoded = decodePathComponent(path)
+  if (decoded === null) return true
+  const normalized = normalizePathSeparators(decoded)
 
   // Check for dangerous patterns
   for (const pattern of DANGEROUS_PATTERNS) {
@@ -118,7 +128,11 @@ export function validatePath(
   }
 
   // Decode and normalize
-  let normalized = decodePathComponent(path)
+  const decoded = decodePathComponent(path)
+  if (decoded === null) {
+    return { valid: false, reason: 'Path is encoded too many times' }
+  }
+  let normalized = decoded
   if (normalize) {
     normalized = normalizePathSeparators(normalized)
   }
@@ -197,7 +211,9 @@ export function sanitizePath(
   const { normalize = true, maxLength = 255 } = config
 
   // Decode
-  let result = decodePathComponent(path)
+  const decoded = decodePathComponent(path)
+  if (decoded === null) return ''
+  let result = decoded
 
   // Normalize separators
   if (normalize) {
@@ -238,7 +254,9 @@ export function isPathContained(path: string, baseDir: string): boolean {
   if (!path || !baseDir) return false
 
   // Normalize both paths
-  const normalizedPath = normalizePathSeparators(decodePathComponent(path))
+  const decoded = decodePathComponent(path)
+  if (decoded === null) return false
+  const normalizedPath = normalizePathSeparators(decoded)
   const normalizedBase = normalizePathSeparators(baseDir)
 
   // Resolve the path (simulate what a file system would do)
@@ -326,7 +344,7 @@ export function sanitizeFilename(filename: string): string {
   result = result.replace(/[<>:"|?*]/g, '')
 
   // Remove leading/trailing dots and spaces
-  result = result.replace(/^[.\s]+|[.\s]+$/g, '')
+  result = result.replace(/^[.\s]+|(?<![.\s])[.\s]+$/g, '')
 
   // Limit length (common file system limit)
   if (result.length > 255) {

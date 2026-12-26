@@ -11,6 +11,10 @@ interface SQLPattern {
 
 /**
  * Common SQL injection patterns
+ *
+ * These run on untrusted input, so each one must take linear time. A pattern with an
+ * opening and a later part stops at the next opening, (?!opening), instead of scanning
+ * the rest of the input once per opening.
  */
 const SQL_PATTERNS: SQLPattern[] = [
   // High severity - Definite attacks
@@ -55,7 +59,7 @@ const SQL_PATTERNS: SQLPattern[] = [
     severity: 'high',
   },
   {
-    pattern: /EXEC(\s+|\()+(sp_|xp_)/gi,
+    pattern: /EXEC[\s(]+(sp_|xp_)/gi,
     name: 'SQL Server stored procedure',
     severity: 'high',
   },
@@ -107,7 +111,7 @@ const SQL_PATTERNS: SQLPattern[] = [
     severity: 'medium',
   },
   {
-    pattern: /\/\*[\s\S]*?\*\//g,
+    pattern: /\/\*(?:(?!\/\*(?!\/))[\s\S])*?\*\//g,
     name: 'Block comment',
     severity: 'medium',
   },
@@ -169,7 +173,7 @@ const SQL_PATTERNS: SQLPattern[] = [
     severity: 'low',
   },
   {
-    pattern: /SELECT\s+[\w\s,*]+\s+FROM/gi,
+    pattern: /SELECT\s(?:(?!SELECT\s(?!\s?FROM))[\w\s,*])+\sFROM/gi,
     name: 'SELECT statement',
     severity: 'low',
   },
